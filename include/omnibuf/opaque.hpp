@@ -501,18 +501,24 @@ struct OneofSubmsgResult {
       out.valid = true;
       return out;
     }
-    if (deep_validate) {
-      auto vr = validate_message_bytes(res.body, 1);
-      if (!vr) return {};
-    }
     if (out.count == 0) {
+      if (deep_validate) {
+        auto vr = validate_message_bytes(res.body, 1);
+        if (!vr) return {};
+      }
       out.single = res.body;
       out.count = 1;
     } else {
       if (out.count == 1) {
+        if (!deep_validate) {
+          auto vr1 = validate_message_bytes(out.single, 1);
+          if (!vr1) return {};
+        }
         out.merged.assign(out.single.begin(), out.single.end());
         out.single = {};
       }
+      auto vr = validate_message_bytes(res.body, 1);
+      if (!vr) return {};
       out.merged.insert(out.merged.end(), res.body.begin(), res.body.end());
       ++out.count;
     }
@@ -756,6 +762,7 @@ template <typename MapOrdFn>
                                             uint8_t elem_wt) noexcept {
   size_t total = 0;
   size_t pos = 0;
+  DecodeState state{};
   while (true) {
     const auto res = next_container_field_fast(packet, pos, field_num, WireArray, 2);
     if (!res.valid) return 0;
@@ -763,6 +770,7 @@ template <typename MapOrdFn>
     pos = res.next_pos;
     const auto hdr = parse_array_header(res.body);
     if (!hdr.ok || hdr.elem_wt != elem_wt) return 0;
+    if (!validate_array_body(res.body, hdr.pos, hdr.elem_wt, hdr.count, 1, state).ok()) return 0;
     if (hdr.count > SIZE_MAX - total) return 0;
     total += hdr.count;
   }
@@ -1610,7 +1618,8 @@ template <bool DeepValidate, bool FastSkip, bool SkipZeroBit, typename MapSlotFn
     const int64_t slot_i = static_cast<int64_t>(map_fnum_to_slot(fnum));
     if (slot_i >= 0) {
       const size_t slot = static_cast<size_t>(slot_i);
-      if (is_dirty(slot)) {
+      const bool in_range = slot < slot_limit && (!SkipZeroBit || slot != 0);
+      if (in_range && is_dirty(slot)) {
         if (clean_start < field_start) {
           dst.insert(dst.end(), raw.begin() + static_cast<ptrdiff_t>(clean_start),
                      raw.begin() + static_cast<ptrdiff_t>(field_start));

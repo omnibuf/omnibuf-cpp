@@ -42,7 +42,7 @@ conformance adapter="./build/conformance-cpp": build
     elif command -v conformance-runner >/dev/null 2>&1; then
         RUNNER="conformance-runner"
     elif command -v go >/dev/null 2>&1; then
-        exec go run github.com/omnibuf/omnibuf-go/cmd/conformance-runner@v0.2.11 "{{adapter}}"
+        exec go run github.com/omnibuf/omnibuf-go/cmd/conformance-runner@v0.2.17 "{{adapter}}"
     else
         echo "conformance-runner binary not found; set CONFORMANCE_RUNNER or install conformance-runner" >&2
         exit 1

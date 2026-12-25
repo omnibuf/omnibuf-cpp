@@ -903,14 +903,23 @@ inline void append_blind_value_json(std::string& out,
             out += "null";
             return;
           }
-          if (x == 0 && std::signbit(x)) {
-            out += "-0";
+          if (x == 0) {
+            out += std::signbit(x) ? "-0" : "0";
             return;
           }
+          const double abs_v = std::fabs(static_cast<double>(x));
+          const bool fixed_range = (abs_v >= 1e-6 && abs_v < 1e21);
           char buf[64];
-          auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), x);
+          auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), x,
+                                         fixed_range ? std::chars_format::fixed
+                                                     : std::chars_format::general);
           (void)ec;
-          out.append(buf, ptr);
+          std::string_view sv(buf, static_cast<size_t>(ptr - buf));
+          if (fixed_range && sv.find('.') != std::string_view::npos) {
+            while (!sv.empty() && sv.back() == '0') sv.remove_suffix(1);
+            if (!sv.empty() && sv.back() == '.') sv.remove_suffix(1);
+          }
+          out.append(sv.data(), sv.size());
         } else if constexpr (std::is_same_v<T, std::string>) {
           append_json_escaped_string(out, x);
         } else if constexpr (std::is_same_v<T, BlindBytes>) {
