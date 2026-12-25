@@ -1,0 +1,86 @@
+edition = "2023";
+
+package omnibuf.editions.closed_defaults;
+
+import "legacy_closed_enum.proto";
+
+option features.enum_type = CLOSED;
+
+enum ClosedNonZero {
+  CNZ_FIRST = 5;
+  CNZ_NEG = -3;
+  CNZ_ZERO = 0;
+}
+
+enum ClosedZero {
+  CZ_ZERO = 0;
+  CZ_ONE = 1;
+  CZ_NEG = -9;
+}
+
+message ClosedHolder {
+  enum InheritedClosed {
+    IC_FIRST = 42;
+    IC_SECOND = 0;
+  }
+
+  InheritedClosed val = 1;
+}
+
+message ClosedAndDefaults {
+  enum NestedClosed {
+    option features.enum_type = CLOSED;
+
+    NC_START = 11;
+    NC_OTHER = -4;
+  }
+
+  ClosedNonZero closed_first_default = 1;
+  ClosedNonZero closed_explicit_default = 2 [default = CNZ_NEG];
+  NestedClosed nested_closed = 3;
+  omnibuf.editions.legacy.LegacyNonZeroClosed imported_closed = 4;
+  omnibuf.editions.legacy.LegacyNonZeroClosed imported_closed_def = 5 [default = LEGACY_CLOSED_NEG];
+  ClosedHolder.InheritedClosed inherited_closed = 6;
+
+  repeated ClosedNonZero closed_list = 7;
+  repeated omnibuf.editions.legacy.LegacyNonZeroClosed imported_closed_list = 8;
+  map<string, ClosedZero> closed_map = 9;
+  map<string, omnibuf.editions.legacy.LegacyZeroClosed> imported_closed_map = 10;
+
+  bool def_bool_true = 11 [default = true];
+  int32 def_i32 = 12 [default = -42];
+  int32 def_i32_min = 13 [default = -2147483648];
+  int64 def_i64 = 14 [default = -9223372036854775808];
+  uint32 def_u32 = 15 [default = 4294967295];
+  uint64 def_u64 = 16 [default = 18446744073709551615];
+  sint32 def_si32 = 17 [default = -12345];
+  sint64 def_si64 = 18 [default = 9876543210];
+  fixed32 def_fx32 = 19 [default = 305419896];
+  fixed64 def_fx64 = 20 [default = 1311768467294899695];
+  sfixed32 def_sfx32 = 21 [default = -777];
+  sfixed64 def_sfx64 = 22 [default = -8888888888];
+
+  float def_f32_val = 23 [default = 1.5];
+  float def_f32_neg_zero = 24 [default = -0.0];
+  float def_f32_inf = 25 [default = inf];
+  float def_f32_ninf = 26 [default = -inf];
+  float def_f32_nan = 27 [default = nan];
+
+  double def_f64_val = 28 [default = -2.25];
+  double def_f64_neg_zero = 29 [default = -0.0];
+  double def_f64_inf = 30 [default = inf];
+  double def_f64_ninf = 31 [default = -inf];
+  double def_f64_nan = 32 [default = nan];
+
+  string def_str_escaped = 33 [default = "a\nb\tc\"d\\e\303\251\000z"];
+  bytes def_bytes_escaped = 34 [default = "\000\001\377\xfe\n\"\\ABC"];
+
+  oneof custom_pick {
+    int32 pick_i32 = 35 [default = 77];
+    double pick_neg_zero = 36 [default = -0.0];
+    string pick_str = 37 [default = "oneof\n\303\251"];
+    bytes pick_bytes = 38 [default = "\000\377\xab"];
+    ClosedNonZero pick_closed = 39;
+    ClosedNonZero pick_closed_def = 40 [default = CNZ_NEG];
+  }
+}

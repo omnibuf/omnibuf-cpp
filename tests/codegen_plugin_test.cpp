@@ -641,35 +641,49 @@ void test_codegen_rejects_unsupported_editions() {
   }
 }
 
-void test_codegen_rejects_editions_closed_enums_declared_and_cross_file() {
-  // 1. Top-level CLOSED enum in Edition 2023.
+void test_codegen_accepts_editions_closed_enums_declared_and_cross_file() {
+  // 1. Top-level CLOSED enum in Edition 2023 with non-zero first enumerator.
   {
     omnibuf::proto::FileDescriptorProto file;
     file.name = "closed_top.proto";
-    file.package = "bad";
+    file.package = "ok";
     file.syntax = "editions";
     file.edition = 1000;
     file.enum_types.push_back(
-        make_enum("ClosedE", {{"CLOSED_E_ZERO", 0}}, {.enum_type = 2}));
+        make_enum("ClosedE", {{"CLOSED_E_FIVE", 5}, {"CLOSED_E_NEG", -2}}, {.enum_type = 2}));
+    omnibuf::proto::DescriptorProto msg;
+    msg.name = "M";
+    msg.fields.push_back(make_field("e", 1, omnibuf::proto::FieldType::Enum,
+                                    omnibuf::proto::FieldLabel::Optional, ".ok.ClosedE"));
+    file.message_types.push_back(std::move(msg));
     omnibuf::proto::CodeGeneratorRequest req;
     req.files_to_generate = {"closed_top.proto"};
     req.proto_files.push_back(std::move(file));
     const PluginResponse resp = invoke_codegen_plugin(req);
     EXPECT(resp.exited_cleanly);
-    EXPECT(resp.error.find("CLOSED") != std::string::npos);
+    EXPECT_MSG(resp.error.empty(), resp.error.c_str());
+    const auto it = resp.files.find("closed_top.omnibuf.pb.hpp");
+    EXPECT(it != resp.files.end());
+    if (it != resp.files.end()) {
+      EXPECT(it->second.find("enum class ClosedE : int32_t") != std::string::npos);
+      EXPECT(it->second.find("static_cast<::ok::ClosedE>(5)") != std::string::npos);
+    }
   }
 
-  // 2. Nested CLOSED enum inherited from file features.enum_type = CLOSED.
+  // 2. Nested CLOSED enum inherited from file features.enum_type = CLOSED in Edition 2026.
   {
     omnibuf::proto::FileDescriptorProto file;
     file.name = "closed_nested.proto";
-    file.package = "bad";
+    file.package = "ok";
     file.syntax = "editions";
     file.edition = 1002;
     file.features.enum_type = 2;
     omnibuf::proto::DescriptorProto msg;
     msg.name = "Holder";
-    msg.enum_types.push_back(make_enum("NestedClosed", {{"ZERO", 0}}));
+    msg.enum_types.push_back(make_enum("NestedClosed", {{"FIRST", 11}, {"ZERO", 0}}));
+    msg.fields.push_back(make_field("nc", 1, omnibuf::proto::FieldType::Enum,
+                                    omnibuf::proto::FieldLabel::Optional,
+                                    ".ok.Holder.NestedClosed"));
     file.message_types.push_back(std::move(msg));
 
     omnibuf::proto::CodeGeneratorRequest req;
@@ -677,16 +691,22 @@ void test_codegen_rejects_editions_closed_enums_declared_and_cross_file() {
     req.proto_files.push_back(std::move(file));
     const PluginResponse resp = invoke_codegen_plugin(req);
     EXPECT(resp.exited_cleanly);
-    EXPECT(resp.error.find("CLOSED") != std::string::npos);
+    EXPECT_MSG(resp.error.empty(), resp.error.c_str());
+    const auto it = resp.files.find("closed_nested.omnibuf.pb.hpp");
+    EXPECT(it != resp.files.end());
+    if (it != resp.files.end()) {
+      EXPECT(it->second.find("static_cast<::ok::Holder::NestedClosed>(11)") != std::string::npos);
+    }
   }
 
-  // 3. Cross-file imported proto2 closed enum referenced by singular field and map value.
-  for (bool via_map : {false, true}) {
+  // 3. Cross-file imported proto2 closed enum referenced by singular field, repeated, and map value.
+  for (int mode = 0; mode < 3; ++mode) {
     omnibuf::proto::FileDescriptorProto p2_dep;
     p2_dep.name = "legacy_p2.proto";
     p2_dep.package = "legacy";
     p2_dep.syntax = "proto2";
-    p2_dep.enum_types.push_back(make_enum("LegacyClosed", {{"ZERO", 0}, {"ONE", 1}}));
+    p2_dep.enum_types.push_back(
+        make_enum("LegacyClosed", {{"START", 7}, {"ZERO", 0}, {"NEG", -3}}));
 
     omnibuf::proto::FileDescriptorProto ed_file;
     ed_file.name = "use_p2.proto";
@@ -697,9 +717,13 @@ void test_codegen_rejects_editions_closed_enums_declared_and_cross_file() {
 
     omnibuf::proto::DescriptorProto msg;
     msg.name = "UsesClosed";
-    if (!via_map) {
+    if (mode == 0) {
       msg.fields.push_back(make_field("e", 1, omnibuf::proto::FieldType::Enum,
                                       omnibuf::proto::FieldLabel::Optional,
+                                      ".legacy.LegacyClosed"));
+    } else if (mode == 1) {
+      msg.fields.push_back(make_field("es", 1, omnibuf::proto::FieldType::Enum,
+                                      omnibuf::proto::FieldLabel::Repeated,
                                       ".legacy.LegacyClosed"));
     } else {
       msg.fields.push_back(make_field("m", 1, omnibuf::proto::FieldType::Message,
@@ -721,7 +745,12 @@ void test_codegen_rejects_editions_closed_enums_declared_and_cross_file() {
     req.proto_files = {std::move(p2_dep), std::move(ed_file)};
     const PluginResponse resp = invoke_codegen_plugin(req);
     EXPECT(resp.exited_cleanly);
-    EXPECT_MSG(resp.error.find("CLOSED") != std::string::npos, resp.error.c_str());
+    EXPECT_MSG(resp.error.empty(), resp.error.c_str());
+    const auto it = resp.files.find("use_p2.omnibuf.pb.hpp");
+    EXPECT(it != resp.files.end());
+    if (it != resp.files.end() && mode == 0) {
+      EXPECT(it->second.find("static_cast<::legacy::LegacyClosed>(7)") != std::string::npos);
+    }
   }
 
   // 4. Cross-file imported proto3 open enum IS allowed in Editions.
@@ -751,6 +780,22 @@ void test_codegen_rejects_editions_closed_enums_declared_and_cross_file() {
     const PluginResponse resp = invoke_codegen_plugin(req);
     EXPECT(resp.exited_cleanly);
     EXPECT_MSG(resp.error.empty(), resp.error.c_str());
+  }
+
+  // 5. Unsupported enum_type feature value is still rejected.
+  {
+    omnibuf::proto::FileDescriptorProto file;
+    file.name = "bad_et.proto";
+    file.package = "bad";
+    file.syntax = "editions";
+    file.edition = 1000;
+    file.enum_types.push_back(make_enum("BadE", {{"ZERO", 0}}, {.enum_type = 99}));
+    omnibuf::proto::CodeGeneratorRequest req;
+    req.files_to_generate = {"bad_et.proto"};
+    req.proto_files.push_back(std::move(file));
+    const PluginResponse resp = invoke_codegen_plugin(req);
+    EXPECT(resp.exited_cleanly);
+    EXPECT(resp.error.find("enum_type") != std::string::npos);
   }
 }
 
@@ -839,25 +884,51 @@ void test_codegen_rejects_editions_legacy_required_and_utf8_none() {
 }
 
 void test_codegen_editions_defaults_and_extensions() {
-  // 1. Non-zero custom defaults rejected across types (including cross-file enum).
+  // 1. Valid non-zero custom defaults accepted across types (including -0.0, inf, -inf, nan,
+  //    escaped string/bytes, and cross-file open/closed enums); malformed defaults rejected.
   struct DefCase {
     omnibuf::proto::FieldType type;
     std::string type_name;
     std::string def_val;
     bool expect_ok;
+    std::string expected_hdr_substr{};
   };
   const std::vector<DefCase> cases = {
-      {omnibuf::proto::FieldType::Int32, "", "0", true},
-      {omnibuf::proto::FieldType::Int32, "", "7", false},
-      {omnibuf::proto::FieldType::Bool, "", "false", true},
-      {omnibuf::proto::FieldType::Bool, "", "true", false},
-      {omnibuf::proto::FieldType::Double, "", "0.0", true},
-      {omnibuf::proto::FieldType::Double, "", "-0.0", false},
-      {omnibuf::proto::FieldType::Double, "", "1.25", false},
-      {omnibuf::proto::FieldType::String, "", "abc", false},
-      {omnibuf::proto::FieldType::Bytes, "", "ab", false},
-      {omnibuf::proto::FieldType::Enum, ".imp.ImpStatus", "IMP_ZERO", true},
-      {omnibuf::proto::FieldType::Enum, ".imp.ImpStatus", "IMP_ONE", false},
+      {omnibuf::proto::FieldType::Int32, "", "0", true, "return 0;"},
+      {omnibuf::proto::FieldType::Int32, "", "7", true, "return 7;"},
+      {omnibuf::proto::FieldType::Int32, "", "-2147483648", true, "(-2147483647 - 1)"},
+      {omnibuf::proto::FieldType::Int64, "", "-9223372036854775808", true,
+       "(-9223372036854775807LL - 1)"},
+      {omnibuf::proto::FieldType::Bool, "", "false", true, "return false;"},
+      {omnibuf::proto::FieldType::Bool, "", "true", true, "return true;"},
+      {omnibuf::proto::FieldType::Float, "", "-0.0", true, "bits_to_float32(0x80000000u)"},
+      {omnibuf::proto::FieldType::Float, "", "inf", true, "bits_to_float32(0x7F800000u)"},
+      {omnibuf::proto::FieldType::Float, "", "-inf", true, "bits_to_float32(0xFF800000u)"},
+      {omnibuf::proto::FieldType::Float, "", "nan", true, "bits_to_float32("},
+      {omnibuf::proto::FieldType::Double, "", "0.0", true, "return 0.0;"},
+      {omnibuf::proto::FieldType::Double, "", "-0.0", true,
+       "bits_to_float64(0x8000000000000000ULL)"},
+      {omnibuf::proto::FieldType::Double, "", "inf", true,
+       "bits_to_float64(0x7FF0000000000000ULL)"},
+      {omnibuf::proto::FieldType::Double, "", "-inf", true,
+       "bits_to_float64(0xFFF0000000000000ULL)"},
+      {omnibuf::proto::FieldType::Double, "", "nan", true, "bits_to_float64("},
+      {omnibuf::proto::FieldType::Double, "", "1.25", true, "bits_to_float64("},
+      {omnibuf::proto::FieldType::String, "", "abc\n\xC3\xA9", true, "0xC3"},
+      {omnibuf::proto::FieldType::Bytes, "", "\\000\\377\\xfeAB", true, "0xFFu"},
+      {omnibuf::proto::FieldType::Enum, ".imp.ImpStatus", "IMP_ZERO", true,
+       "static_cast<::imp::ImpStatus>(0)"},
+      {omnibuf::proto::FieldType::Enum, ".imp.ImpStatus", "IMP_ONE", true,
+       "static_cast<::imp::ImpStatus>(1)"},
+      {omnibuf::proto::FieldType::Enum, ".imp.ImpClosed", "", true,
+       "static_cast<::imp::ImpClosed>(9)"},
+      {omnibuf::proto::FieldType::Enum, ".imp.ImpClosed", "IC_NEG", true,
+       "static_cast<::imp::ImpClosed>(-4)"},
+      // Malformed defaults remain rejected.
+      {omnibuf::proto::FieldType::Int32, "", "99999999999999", false, ""},
+      {omnibuf::proto::FieldType::String, "", std::string("\xC3\x28", 2), false, ""},
+      {omnibuf::proto::FieldType::Bytes, "", "\\q", false, ""},
+      {omnibuf::proto::FieldType::Enum, ".imp.ImpStatus", "DOES_NOT_EXIST", false, ""},
   };
 
   for (const auto& c : cases) {
@@ -867,6 +938,8 @@ void test_codegen_editions_defaults_and_extensions() {
     dep.syntax = "editions";
     dep.edition = 1002;
     dep.enum_types.push_back(make_enum("ImpStatus", {{"IMP_ZERO", 0}, {"IMP_ONE", 1}}));
+    dep.enum_types.push_back(
+        make_enum("ImpClosed", {{"IC_FIRST", 9}, {"IC_NEG", -4}}, {.enum_type = 2}));
 
     omnibuf::proto::FileDescriptorProto file;
     file.name = "defs.proto";
@@ -888,9 +961,38 @@ void test_codegen_editions_defaults_and_extensions() {
     EXPECT(resp.exited_cleanly);
     if (c.expect_ok) {
       EXPECT_MSG(resp.error.empty(), resp.error.c_str());
+      const auto it = resp.files.find("defs.omnibuf.pb.hpp");
+      EXPECT(it != resp.files.end());
+      if (it != resp.files.end() && !c.expected_hdr_substr.empty()) {
+        EXPECT_MSG(it->second.find(c.expected_hdr_substr) != std::string::npos,
+                   c.expected_hdr_substr.c_str());
+      }
     } else {
-      EXPECT_MSG(resp.error.find("custom default values") != std::string::npos, resp.error.c_str());
+      EXPECT(!resp.error.empty());
     }
+  }
+
+  // 1b. Default value on IMPLICIT-presence field is rejected.
+  {
+    omnibuf::proto::FileDescriptorProto file;
+    file.name = "imp_def.proto";
+    file.package = "ed";
+    file.syntax = "editions";
+    file.edition = 1000;
+    omnibuf::proto::DescriptorProto msg;
+    msg.name = "BadImpDef";
+    auto f = make_field("x", 1, omnibuf::proto::FieldType::Int32);
+    f.features.presence = 2;
+    f.default_value = "5";
+    msg.fields.push_back(std::move(f));
+    file.message_types.push_back(std::move(msg));
+
+    omnibuf::proto::CodeGeneratorRequest req;
+    req.files_to_generate = {"imp_def.proto"};
+    req.proto_files.push_back(std::move(file));
+    const PluginResponse resp = invoke_codegen_plugin(req);
+    EXPECT(resp.exited_cleanly);
+    EXPECT(!resp.error.empty());
   }
 
   // 2. Option extension in Editions is allowed; non-option extension is rejected.
@@ -945,7 +1047,7 @@ int main() {
   RUN_CASE(test_codegen_escapes_colliding_and_reserved_identifiers);
   RUN_CASE(test_codegen_editions_feature_inheritance_and_group_normalization);
   RUN_CASE(test_codegen_rejects_unsupported_editions);
-  RUN_CASE(test_codegen_rejects_editions_closed_enums_declared_and_cross_file);
+  RUN_CASE(test_codegen_accepts_editions_closed_enums_declared_and_cross_file);
   RUN_CASE(test_codegen_rejects_editions_legacy_required_and_utf8_none);
   RUN_CASE(test_codegen_editions_defaults_and_extensions);
 

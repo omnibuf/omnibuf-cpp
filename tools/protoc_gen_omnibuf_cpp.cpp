@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -302,12 +303,6 @@ std::optional<std::string> validate_message_tree(const std::string& prefix,
     if (!is_supported_field_type(val_f->type)) {
       return "omnibuf: unsupported map value type in " + full;
     }
-    if (is_edition && val_f->type == FieldType::Enum) {
-      auto eit = catalog.enums.find(trim_leading_dot(val_f->type_name));
-      if (eit != catalog.enums.end() && eit->second.is_closed) {
-        return "omnibuf: editions CLOSED enums are not supported in " + full;
-      }
-    }
     return std::nullopt;
   }
 
@@ -338,19 +333,29 @@ std::optional<std::string> validate_message_tree(const std::string& prefix,
       return "omnibuf: proto2 custom default values are not supported: " + ffull;
     }
     if (is_edition) {
-      if (f.type == FieldType::Enum) {
-        auto eit = catalog.enums.find(trim_leading_dot(f.type_name));
-        if (eit != catalog.enums.end() && eit->second.is_closed) {
-          return "omnibuf: editions CLOSED enums are not supported: " + ffull;
+      if (!f.default_value.empty()) {
+        const bool is_real_oneof = !f.proto3_optional && f.oneof_index.has_value();
+        const bool has_explicit_presence =
+            is_real_oneof || (f.label != FieldLabel::Repeated && f.type != FieldType::Message &&
+                              f.proto3_optional);
+        if (!has_explicit_presence || f.label == FieldLabel::Repeated ||
+            f.type == FieldType::Message) {
+          return "omnibuf: editions default values are only supported on explicit-presence scalar and enum fields: " +
+                 ffull;
         }
-        if (!f.default_value.empty()) {
-          const EnumDescriptorProto* ed = (eit != catalog.enums.end()) ? eit->second.desc : nullptr;
-          if (!omnibuf::proto::is_zero_enum_default(f.default_value, ed)) {
-            return "omnibuf: editions custom default values are not supported: " + ffull;
+      }
+      if (f.label != FieldLabel::Repeated && f.type != FieldType::Message) {
+        const EnumDescriptorProto* ed = nullptr;
+        if (f.type == FieldType::Enum) {
+          auto eit = catalog.enums.find(trim_leading_dot(f.type_name));
+          if (eit != catalog.enums.end()) {
+            ed = eit->second.desc;
           }
         }
-      } else if (!f.default_value.empty() && !omnibuf::proto::is_zero_scalar_default(f)) {
-        return "omnibuf: editions custom default values are not supported: " + ffull;
+        auto def_r = omnibuf::proto::parse_scalar_default(f, ed);
+        if (!def_r) {
+          return def_r.error() + ": " + ffull;
+        }
       }
     }
   }
@@ -548,22 +553,196 @@ std::string scalar_cpp_type(const FieldDescriptorProto& f, const TypeCatalog& ca
   return scalar_cpp_type_for_kind(f.type, f.type_name, catalog);
 }
 
+const EnumDescriptorProto* find_enum_desc(const FieldDescriptorProto& f,
+                                          const TypeCatalog& catalog) {
+  if (f.type != FieldType::Enum) return nullptr;
+  auto it = catalog.enums.find(trim_leading_dot(f.type_name));
+  return (it != catalog.enums.end()) ? it->second.desc : nullptr;
+}
+
+omnibuf::proto::ScalarValue resolve_field_default(const FieldDescriptorProto& f,
+                                                  const TypeCatalog& catalog) {
+  auto res = omnibuf::proto::parse_scalar_default(f, find_enum_desc(f, catalog));
+  if (res) {
+    return std::move(res.value());
+  }
+  return omnibuf::proto::DynamicMessage::default_scalar(f.type);
+}
+
+std::string format_hex_u32(uint32_t v) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "0x%08Xu", v);
+  return std::string(buf);
+}
+
+std::string format_hex_u64(uint64_t v) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "0x%016llXULL", static_cast<unsigned long long>(v));
+  return std::string(buf);
+}
+
+std::string default_fn_name(const FieldDescriptorProto& f) {
+  return safe_join_ident("default_", f.name);
+}
+
+std::string default_view_fn_name(const FieldDescriptorProto& f) {
+  return safe_join_ident(default_fn_name(f), "_view");
+}
+
+bool has_nonempty_seq_default(const FieldDescriptorProto& f, const TypeCatalog& catalog) {
+  if (f.type == FieldType::String) {
+    const auto val = resolve_field_default(f, catalog);
+    return !std::get<std::string>(val).empty();
+  }
+  if (f.type == FieldType::Bytes) {
+    const auto val = resolve_field_default(f, catalog);
+    return !std::get<std::vector<uint8_t>>(val).empty();
+  }
+  return false;
+}
+
 std::string scalar_default_literal(const FieldDescriptorProto& f, const TypeCatalog& catalog) {
+  const auto val = resolve_field_default(f, catalog);
   switch (f.type) {
     case FieldType::Bool:
-      return "false";
-    case FieldType::Float:
-      return "0.0f";
-    case FieldType::Double:
-      return "0.0";
-    case FieldType::Enum:
-      return "static_cast<" + resolve_cpp_enum(f.type_name, catalog) + ">(0)";
+      return std::get<bool>(val) ? "true" : "false";
+    case FieldType::Int32:
+    case FieldType::Sint32:
+    case FieldType::Sfixed32: {
+      const int32_t v = std::get<int32_t>(val);
+      if (v == std::numeric_limits<int32_t>::min()) return "(-2147483647 - 1)";
+      return std::to_string(v);
+    }
+    case FieldType::Int64:
+    case FieldType::Sint64:
+    case FieldType::Sfixed64: {
+      const int64_t v = std::get<int64_t>(val);
+      if (v == std::numeric_limits<int64_t>::min()) return "(-9223372036854775807LL - 1)";
+      return std::to_string(v) + "LL";
+    }
+    case FieldType::Uint32:
+    case FieldType::Fixed32:
+      return std::to_string(std::get<uint32_t>(val)) + "u";
+    case FieldType::Uint64:
+    case FieldType::Fixed64:
+      return std::to_string(std::get<uint64_t>(val)) + "ULL";
+    case FieldType::Float: {
+      const uint32_t bits = omnibuf::float32_to_bits(std::get<float>(val));
+      if (bits == 0u) return "0.0f";
+      return "::omnibuf::bits_to_float32(" + format_hex_u32(bits) + ")";
+    }
+    case FieldType::Double: {
+      const uint64_t bits = omnibuf::float64_to_bits(std::get<double>(val));
+      if (bits == 0ULL) return "0.0";
+      return "::omnibuf::bits_to_float64(" + format_hex_u64(bits) + ")";
+    }
+    case FieldType::Enum: {
+      const int32_t v = std::get<int32_t>(val);
+      const std::string num =
+          (v == std::numeric_limits<int32_t>::min()) ? "(-2147483647 - 1)" : std::to_string(v);
+      return "static_cast<" + resolve_cpp_enum(f.type_name, catalog) + ">(" + num + ")";
+    }
     case FieldType::String:
     case FieldType::Bytes:
       return "{}";
     default:
       return "0";
   }
+}
+
+void emit_struct_default_helpers(std::ostringstream& out,
+                                 const FieldDescriptorProto& f,
+                                 const TypeCatalog& catalog,
+                                 std::string_view indent) {
+  if (f.label == FieldLabel::Repeated || f.type == FieldType::Message) return;
+  const std::string def_fn = default_fn_name(f);
+  if (f.type == FieldType::String) {
+    const std::string def_view_fn = default_view_fn_name(f);
+    const auto val = resolve_field_default(f, catalog);
+    const auto& s = std::get<std::string>(val);
+    if (s.empty()) {
+      out << indent << "[[nodiscard]] static constexpr std::string_view " << def_view_fn
+          << "() noexcept { return std::string_view{}; }\n";
+      out << indent << "[[nodiscard]] static std::string " << def_fn
+          << "() { return std::string{}; }\n";
+    } else {
+      out << indent << "[[nodiscard]] static std::string_view " << def_view_fn
+          << "() noexcept {\n";
+      out << indent << "  static constexpr char kDef[" << s.size() << "] = {";
+      for (size_t i = 0; i < s.size(); ++i) {
+        if (i > 0) out << ", ";
+        char bbuf[16];
+        std::snprintf(bbuf, sizeof(bbuf), "0x%02X", static_cast<unsigned char>(s[i]));
+        out << "static_cast<char>(" << bbuf << ")";
+      }
+      out << "};\n";
+      out << indent << "  return std::string_view(kDef, sizeof(kDef));\n";
+      out << indent << "}\n";
+      out << indent << "[[nodiscard]] static std::string " << def_fn << "() {\n";
+      out << indent << "  const auto sv = " << def_view_fn << "();\n";
+      out << indent << "  return std::string(sv.data(), sv.size());\n";
+      out << indent << "}\n";
+    }
+    return;
+  }
+  if (f.type == FieldType::Bytes) {
+    const std::string def_view_fn = default_view_fn_name(f);
+    const auto val = resolve_field_default(f, catalog);
+    const auto& b = std::get<std::vector<uint8_t>>(val);
+    if (b.empty()) {
+      out << indent << "[[nodiscard]] static constexpr std::span<const uint8_t> " << def_view_fn
+          << "() noexcept { return std::span<const uint8_t>{}; }\n";
+      out << indent << "[[nodiscard]] static std::vector<uint8_t> " << def_fn
+          << "() { return std::vector<uint8_t>{}; }\n";
+    } else {
+      out << indent << "[[nodiscard]] static std::span<const uint8_t> " << def_view_fn
+          << "() noexcept {\n";
+      out << indent << "  static constexpr std::array<uint8_t, " << b.size() << "> kDef = {";
+      for (size_t i = 0; i < b.size(); ++i) {
+        if (i > 0) out << ", ";
+        char bbuf[16];
+        std::snprintf(bbuf, sizeof(bbuf), "0x%02Xu", static_cast<unsigned int>(b[i]));
+        out << bbuf;
+      }
+      out << "};\n";
+      out << indent << "  return std::span<const uint8_t>(kDef);\n";
+      out << indent << "}\n";
+      out << indent << "[[nodiscard]] static std::vector<uint8_t> " << def_fn << "() {\n";
+      out << indent << "  const auto sp = " << def_view_fn << "();\n";
+      out << indent << "  return std::vector<uint8_t>(sp.begin(), sp.end());\n";
+      out << indent << "}\n";
+    }
+    return;
+  }
+  out << indent << "[[nodiscard]] static constexpr " << scalar_cpp_type(f, catalog) << " "
+      << def_fn << "() noexcept { return " << scalar_default_literal(f, catalog) << "; }\n";
+}
+
+void emit_delegating_default_helpers(std::ostringstream& out,
+                                     const FieldDescriptorProto& f,
+                                     const MessageRecord& rec,
+                                     const TypeCatalog& catalog,
+                                     std::string_view indent) {
+  if (f.label == FieldLabel::Repeated || f.type == FieldType::Message) return;
+  const std::string def_fn = default_fn_name(f);
+  if (f.type == FieldType::String) {
+    const std::string def_view_fn = default_view_fn_name(f);
+    out << indent << "[[nodiscard]] static std::string_view " << def_view_fn
+        << "() noexcept { return " << rec.cpp_qualified << "::" << def_view_fn << "(); }\n";
+    out << indent << "[[nodiscard]] static std::string " << def_fn << "() { return "
+        << rec.cpp_qualified << "::" << def_fn << "(); }\n";
+    return;
+  }
+  if (f.type == FieldType::Bytes) {
+    const std::string def_view_fn = default_view_fn_name(f);
+    out << indent << "[[nodiscard]] static std::span<const uint8_t> " << def_view_fn
+        << "() noexcept { return " << rec.cpp_qualified << "::" << def_view_fn << "(); }\n";
+    out << indent << "[[nodiscard]] static std::vector<uint8_t> " << def_fn << "() { return "
+        << rec.cpp_qualified << "::" << def_fn << "(); }\n";
+    return;
+  }
+  out << indent << "[[nodiscard]] static constexpr " << scalar_cpp_type(f, catalog) << " "
+      << def_fn << "() noexcept { return " << rec.cpp_qualified << "::" << def_fn << "(); }\n";
 }
 
 std::string wire_const_expr(FieldType t) {
@@ -784,6 +963,20 @@ MessagePlan build_message_plan(const MessageRecord& rec,
   plan.field_idents.resize(msg.fields.size());
   plan.field_uses_box.assign(msg.fields.size(), false);
 
+  for (const auto& f : msg.fields) {
+    if (f.label != FieldLabel::Repeated && f.type != FieldType::Message) {
+      used_members.insert(default_fn_name(f));
+      used_members.insert(safe_join_ident("get_", f.name));
+      if (f.type == FieldType::String || f.type == FieldType::Bytes) {
+        used_members.insert(default_view_fn_name(f));
+        used_members.insert(safe_join_ident(safe_join_ident("get_", f.name), "_view"));
+      }
+      if (is_explicit_optional_scalar(f, rec.is_proto2) || is_real_oneof_field(f)) {
+        used_members.insert(safe_join_ident("has_", f.name));
+      }
+    }
+  }
+
   for (size_t i = 0; i < msg.fields.size(); ++i) {
     const auto& f = msg.fields[i];
     std::string ident = sanitize_field_ident(f.name, used_members);
@@ -807,7 +1000,11 @@ MessagePlan build_message_plan(const MessageRecord& rec,
 void emit_enum(std::ostringstream& out, const EnumDescriptorProto& e, std::string_view indent) {
   out << indent << "enum class " << sanitize_basic_ident(e.name) << " : int32_t {\n";
   for (const auto& v : e.values) {
-    out << indent << "  " << sanitize_basic_ident(v.name) << " = " << v.number << ",\n";
+    if (v.number == std::numeric_limits<int32_t>::min()) {
+      out << indent << "  " << sanitize_basic_ident(v.name) << " = (-2147483647 - 1),\n";
+    } else {
+      out << indent << "  " << sanitize_basic_ident(v.name) << " = " << v.number << ",\n";
+    }
   }
   out << indent << "};\n\n";
 }
@@ -1277,8 +1474,14 @@ void emit_clear_single_member(std::ostringstream& out,
     }
   } else if (is_optional_scalar) {
     out << indent << ident << ".reset();\n";
-  } else if (is_repeated || f.type == FieldType::String || f.type == FieldType::Bytes) {
+  } else if (is_repeated) {
     out << indent << ident << ".clear();\n";
+  } else if (f.type == FieldType::String || f.type == FieldType::Bytes) {
+    if (has_nonempty_seq_default(f, catalog)) {
+      out << indent << ident << " = " << default_fn_name(f) << "();\n";
+    } else {
+      out << indent << ident << ".clear();\n";
+    }
   } else {
     out << indent << ident << " = " << scalar_default_literal(f, catalog) << ";\n";
   }
@@ -1355,7 +1558,12 @@ void emit_struct_declaration_recursive(std::ostringstream& out,
     } else if (is_opt_scalar) {
       out << inner << "std::optional<" << scalar_cpp_type(f, catalog) << "> " << ident << "{};\n";
     } else if (f.type == FieldType::String || f.type == FieldType::Bytes) {
-      out << inner << scalar_cpp_type(f, catalog) << " " << ident << "{};\n";
+      if (has_nonempty_seq_default(f, catalog)) {
+        out << inner << scalar_cpp_type(f, catalog) << " " << ident << " = " << default_fn_name(f)
+            << "();\n";
+      } else {
+        out << inner << scalar_cpp_type(f, catalog) << " " << ident << "{};\n";
+      }
     } else {
       out << inner << scalar_cpp_type(f, catalog) << " " << ident << " = "
           << scalar_default_literal(f, catalog) << ";\n";
@@ -1366,6 +1574,96 @@ void emit_struct_declaration_recursive(std::ostringstream& out,
     out << inner << ro.enum_name << " " << ro.member_var << " = " << ro.enum_name << "::kNotSet;\n";
   }
   if (!msg.fields.empty() || !plan.real_oneofs.empty()) {
+    out << "\n";
+  }
+
+  // Scalar and enum default helpers and value-resolving getters
+  bool emitted_default_section = false;
+  for (size_t i = 0; i < msg.fields.size(); ++i) {
+    const auto& f = msg.fields[i];
+    if (f.label == FieldLabel::Repeated || f.type == FieldType::Message) continue;
+    emitted_default_section = true;
+    const std::string& ident = plan.field_idents[i];
+    const bool is_opt_scalar = is_explicit_optional_scalar(f, rec.is_proto2);
+    const bool is_oneof = is_real_oneof_field(f);
+    const std::string def_fn = default_fn_name(f);
+    const std::string get_fn = safe_join_ident("get_", f.name);
+
+    emit_struct_default_helpers(out, f, catalog, inner);
+    if (is_opt_scalar) {
+      out << inner << "[[nodiscard]] bool " << safe_join_ident("has_", f.name)
+          << "() const noexcept { return this->" << ident << ".has_value(); }\n";
+    }
+
+    if (f.type == FieldType::String) {
+      const std::string def_view_fn = default_view_fn_name(f);
+      const std::string get_view_fn = safe_join_ident(get_fn, "_view");
+      if (is_opt_scalar) {
+        out << inner << "[[nodiscard]] std::string_view " << get_view_fn
+            << "() const noexcept { return this->" << ident << ".has_value() ? std::string_view(*this->"
+            << ident << ") : " << def_view_fn << "(); }\n";
+        out << inner << "[[nodiscard]] std::string " << get_fn << "() const { return this->"
+            << ident << ".has_value() ? *this->" << ident << " : " << def_fn << "(); }\n";
+      } else if (is_oneof) {
+        const auto& ro = plan.real_oneofs[plan.oneof_idx_to_plan.at(*f.oneof_index)];
+        const std::string case_val = ro.enum_name + "::k" + to_pascal_case(f.name);
+        out << inner << "[[nodiscard]] std::string_view " << get_view_fn
+            << "() const noexcept { return this->" << ro.member_var << " == " << case_val
+            << " ? std::string_view(this->" << ident << ") : " << def_view_fn << "(); }\n";
+        out << inner << "[[nodiscard]] std::string " << get_fn << "() const { return this->"
+            << ro.member_var << " == " << case_val << " ? this->" << ident << " : " << def_fn
+            << "(); }\n";
+      } else {
+        out << inner << "[[nodiscard]] std::string_view " << get_view_fn
+            << "() const noexcept { return this->" << ident << "; }\n";
+        out << inner << "[[nodiscard]] std::string " << get_fn << "() const { return this->"
+            << ident << "; }\n";
+      }
+    } else if (f.type == FieldType::Bytes) {
+      const std::string def_view_fn = default_view_fn_name(f);
+      const std::string get_view_fn = safe_join_ident(get_fn, "_view");
+      if (is_opt_scalar) {
+        out << inner << "[[nodiscard]] std::span<const uint8_t> " << get_view_fn
+            << "() const noexcept { return this->" << ident
+            << ".has_value() ? std::span<const uint8_t>(*this->" << ident << ") : " << def_view_fn
+            << "(); }\n";
+        out << inner << "[[nodiscard]] std::vector<uint8_t> " << get_fn
+            << "() const { return this->" << ident << ".has_value() ? *this->" << ident << " : "
+            << def_fn << "(); }\n";
+      } else if (is_oneof) {
+        const auto& ro = plan.real_oneofs[plan.oneof_idx_to_plan.at(*f.oneof_index)];
+        const std::string case_val = ro.enum_name + "::k" + to_pascal_case(f.name);
+        out << inner << "[[nodiscard]] std::span<const uint8_t> " << get_view_fn
+            << "() const noexcept { return this->" << ro.member_var << " == " << case_val
+            << " ? std::span<const uint8_t>(this->" << ident << ") : " << def_view_fn << "(); }\n";
+        out << inner << "[[nodiscard]] std::vector<uint8_t> " << get_fn
+            << "() const { return this->" << ro.member_var << " == " << case_val << " ? this->"
+            << ident << " : " << def_fn << "(); }\n";
+      } else {
+        out << inner << "[[nodiscard]] std::span<const uint8_t> " << get_view_fn
+            << "() const noexcept { return this->" << ident << "; }\n";
+        out << inner << "[[nodiscard]] std::vector<uint8_t> " << get_fn
+            << "() const { return this->" << ident << "; }\n";
+      }
+    } else {
+      const std::string cpp_t = scalar_cpp_type(f, catalog);
+      if (is_opt_scalar) {
+        out << inner << "[[nodiscard]] " << cpp_t << " " << get_fn
+            << "() const noexcept { return this->" << ident << ".has_value() ? *this->" << ident
+            << " : " << def_fn << "(); }\n";
+      } else if (is_oneof) {
+        const auto& ro = plan.real_oneofs[plan.oneof_idx_to_plan.at(*f.oneof_index)];
+        const std::string case_val = ro.enum_name + "::k" + to_pascal_case(f.name);
+        out << inner << "[[nodiscard]] " << cpp_t << " " << get_fn
+            << "() const noexcept { return this->" << ro.member_var << " == " << case_val
+            << " ? this->" << ident << " : " << def_fn << "(); }\n";
+      } else {
+        out << inner << "[[nodiscard]] " << cpp_t << " " << get_fn
+            << "() const noexcept { return this->" << ident << "; }\n";
+      }
+    }
+  }
+  if (emitted_default_section) {
     out << "\n";
   }
 
@@ -2955,6 +3253,10 @@ void emit_opaque_class(std::ostringstream& cls_out,
       }
     };
 
+    const std::string def_fn = default_fn_name(f);
+    const std::string def_view_fn = default_view_fn_name(f);
+    emit_delegating_default_helpers(cls_out, f, rec, catalog, "  ");
+
     if (is_opt_scalar) {
       cls_out << "  [[nodiscard]] ::omnibuf::Result<std::optional<" << cpp_t << ">> try_get_"
               << f.name << "() const {\n";
@@ -3017,6 +3319,108 @@ void emit_opaque_class(std::ostringstream& cls_out,
               << ">{std::nullopt};\n";
       cls_out << "  }\n";
 
+      cls_out << "  [[nodiscard]] " << cpp_t << " "
+              << safe_join_ident(safe_join_ident("get_", f.name), "_or_default") << "() const {\n";
+      cls_out << "    auto v = get_" << f.name << "();\n";
+      cls_out << "    return v.has_value() ? std::move(*v) : " << def_fn << "();\n";
+      cls_out << "  }\n";
+
+      cls_out << "  [[nodiscard]] ::omnibuf::Result<" << cpp_t << "> "
+              << safe_join_ident(safe_join_ident("try_get_", f.name), "_or_default")
+              << "() const {\n";
+      cls_out << "    auto r = try_get_" << f.name << "();\n";
+      cls_out << "    if (!r) return ::omnibuf::Error{r.error()};\n";
+      cls_out << "    return r.value().has_value() ? std::move(*r.value()) : " << def_fn
+              << "();\n";
+      cls_out << "  }\n";
+
+      if (f.type == FieldType::String) {
+        cls_out << "  [[nodiscard]] std::string_view "
+                << safe_join_ident(safe_join_ident("get_", f.name), "_view_or_default")
+                << "() const {\n";
+        cls_out << "    if (is_dirty_ord_(" << idx << "u)) {\n";
+        cls_out << "      return " << heap_ref << ".has_value() ? std::string_view(*" << heap_ref
+                << ") : " << def_view_fn << "();\n";
+        cls_out << "    }\n";
+        cls_out << "    const uint8_t ds = ensure_dir_();\n";
+        cls_out << "    if (ds == 3u) return " << def_view_fn << "();\n";
+        cls_out << "    if (ds == 2u) {\n";
+        cls_out << "      if (!dir_has_(" << idx << "u)) return " << def_view_fn << "();\n";
+        cls_out << "      const auto sr = ::omnibuf::read_str_slice_fast(raw(), dir_offsets_["
+                << idx << "u]);\n";
+        cls_out << "      return sr ? std::string_view(reinterpret_cast<const char*>(sr.ptr), sr.len) : "
+                << def_view_fn << "();\n";
+        cls_out << "    }\n";
+        cls_out << "    const auto [sv, ok] = ::omnibuf::read_string_view(raw(), " << fnum
+                << "u);\n";
+        cls_out << "    return ok ? sv : " << def_view_fn << "();\n";
+        cls_out << "  }\n";
+
+        cls_out << "  [[nodiscard]] ::omnibuf::Result<std::string_view> "
+                << safe_join_ident(safe_join_ident("try_get_", f.name), "_view_or_default")
+                << "() const {\n";
+        cls_out << "    if (is_dirty_ord_(" << idx << "u)) {\n";
+        cls_out << "      if (!" << heap_ref << ".has_value()) return " << def_view_fn << "();\n";
+        cls_out << "      if (!::omnibuf::is_valid_utf8(*" << heap_ref
+                << ")) return ::omnibuf::Error{\"omnibuf: invalid UTF-8 in WireString\"};\n";
+        cls_out << "      return std::string_view(*" << heap_ref << ");\n";
+        cls_out << "    }\n";
+        cls_out << "    const uint8_t ds = ensure_dir_();\n";
+        cls_out << "    if (ds == 3u) return ::omnibuf::Error{\"omnibuf: corrupt packet\"};\n";
+        cls_out << "    if (ds == 2u) {\n";
+        cls_out << "      if (!dir_has_(" << idx << "u)) return " << def_view_fn << "();\n";
+        cls_out << "      const auto sr = ::omnibuf::read_str_slice_fast(raw(), dir_offsets_["
+                << idx << "u]);\n";
+        cls_out << "      if (!sr) return ::omnibuf::Error{sr.err};\n";
+        cls_out << "      return std::string_view(reinterpret_cast<const char*>(sr.ptr), sr.len);\n";
+        cls_out << "    }\n";
+        cls_out << "    auto r = ::omnibuf::try_read_string_view(raw(), " << fnum << "u);\n";
+        cls_out << "    if (!r) return ::omnibuf::Error{r.error()};\n";
+        cls_out << "    return r.value().value_or(" << def_view_fn << "());\n";
+        cls_out << "  }\n";
+      } else if (f.type == FieldType::Bytes) {
+        cls_out << "  [[nodiscard]] std::span<const uint8_t> "
+                << safe_join_ident(safe_join_ident("get_", f.name), "_view_or_default")
+                << "() const {\n";
+        cls_out << "    if (is_dirty_ord_(" << idx << "u)) {\n";
+        cls_out << "      return " << heap_ref << ".has_value() ? std::span<const uint8_t>(*"
+                << heap_ref << ") : " << def_view_fn << "();\n";
+        cls_out << "    }\n";
+        cls_out << "    const uint8_t ds = ensure_dir_();\n";
+        cls_out << "    if (ds == 3u) return " << def_view_fn << "();\n";
+        cls_out << "    if (ds == 2u) {\n";
+        cls_out << "      if (!dir_has_(" << idx << "u)) return " << def_view_fn << "();\n";
+        cls_out << "      const auto br = ::omnibuf::read_len_slice_fast(raw(), dir_offsets_["
+                << idx << "u], 0);\n";
+        cls_out << "      return br ? br.span() : " << def_view_fn << "();\n";
+        cls_out << "    }\n";
+        cls_out << "    const auto [sp, ok] = ::omnibuf::read_bytes_view(raw(), " << fnum
+                << "u);\n";
+        cls_out << "    return ok ? sp : " << def_view_fn << "();\n";
+        cls_out << "  }\n";
+
+        cls_out << "  [[nodiscard]] ::omnibuf::Result<std::span<const uint8_t>> "
+                << safe_join_ident(safe_join_ident("try_get_", f.name), "_view_or_default")
+                << "() const {\n";
+        cls_out << "    if (is_dirty_ord_(" << idx << "u)) {\n";
+        cls_out << "      return " << heap_ref << ".has_value() ? std::span<const uint8_t>(*"
+                << heap_ref << ") : " << def_view_fn << "();\n";
+        cls_out << "    }\n";
+        cls_out << "    const uint8_t ds = ensure_dir_();\n";
+        cls_out << "    if (ds == 3u) return ::omnibuf::Error{\"omnibuf: corrupt packet\"};\n";
+        cls_out << "    if (ds == 2u) {\n";
+        cls_out << "      if (!dir_has_(" << idx << "u)) return " << def_view_fn << "();\n";
+        cls_out << "      const auto br = ::omnibuf::read_len_slice_fast(raw(), dir_offsets_["
+                << idx << "u], 0);\n";
+        cls_out << "      if (!br) return ::omnibuf::Error{br.err};\n";
+        cls_out << "      return br.span();\n";
+        cls_out << "    }\n";
+        cls_out << "    auto r = ::omnibuf::try_read_bytes_view(raw(), " << fnum << "u);\n";
+        cls_out << "    if (!r) return ::omnibuf::Error{r.error()};\n";
+        cls_out << "    return r.value().value_or(" << def_view_fn << "());\n";
+        cls_out << "  }\n";
+      }
+
       cls_out << "  void set_" << f.name << "(std::optional<" << cpp_t << "> v) {\n";
       cls_out << "    " << heap_mut << " = std::move(v);\n";
       cls_out << "    mark_dirty_ord_(" << idx << "u);\n";
@@ -3030,27 +3434,31 @@ void emit_opaque_class(std::ostringstream& cls_out,
       if (is_oneof) {
         const auto& ro = plan.real_oneofs[plan.oneof_idx_to_plan.at(*f.oneof_index)];
         cls_out << "      if (dirty_scalars_.oneof_" << ro.oneof_index << "_active_ != " << fnum
-                << "u) return {};\n";
+                << "u) return " << def_view_fn << "();\n";
       }
       cls_out << "      return " << heap_ref << ";\n";
       cls_out << "    }\n";
       cls_out << "    const uint8_t ds = ensure_dir_();\n";
-      cls_out << "    if (ds == 3u) return {};\n";
+      cls_out << "    if (ds == 3u) return " << def_view_fn << "();\n";
       cls_out << "    if (ds == 2u) {\n";
-      cls_out << "      if (!dir_has_(" << idx << "u)) return {};\n";
+      cls_out << "      if (!dir_has_(" << idx << "u)) return " << def_view_fn << "();\n";
       cls_out << "      const auto sr = ::omnibuf::read_str_slice_fast(raw(), dir_offsets_[" << idx
               << "u]);\n";
-      cls_out << "      return sr ? std::string_view(reinterpret_cast<const char*>(sr.ptr), sr.len) : std::string_view{};\n";
+      cls_out << "      return sr ? std::string_view(reinterpret_cast<const char*>(sr.ptr), sr.len) : "
+              << def_view_fn << "();\n";
       cls_out << "    }\n";
       if (is_oneof) {
-        cls_out << "    return ::omnibuf::read_oneof_string_view(raw(), " << fnum << "u, "
-                << oneof_group_ref << ").first;\n";
+        cls_out << "    const auto [sv, ok] = ::omnibuf::read_oneof_string_view(raw(), " << fnum
+                << "u, " << oneof_group_ref << ");\n";
       } else {
-        cls_out << "    return ::omnibuf::read_string_view(raw(), " << fnum << "u).first;\n";
+        cls_out << "    const auto [sv, ok] = ::omnibuf::read_string_view(raw(), " << fnum
+                << "u);\n";
       }
+      cls_out << "    return ok ? sv : " << def_view_fn << "();\n";
       cls_out << "  }\n";
       cls_out << "  [[nodiscard]] std::string get_" << f.name << "() const {\n";
-      cls_out << "    return std::string(get_" << f.name << "_view());\n";
+      cls_out << "    const auto sv = get_" << f.name << "_view();\n";
+      cls_out << "    return std::string(sv.data(), sv.size());\n";
       cls_out << "  }\n";
       cls_out << "  [[nodiscard]] ::omnibuf::Result<std::string_view> try_get_" << f.name
               << "_view() const {\n";
@@ -3058,7 +3466,7 @@ void emit_opaque_class(std::ostringstream& cls_out,
       if (is_oneof) {
         const auto& ro = plan.real_oneofs[plan.oneof_idx_to_plan.at(*f.oneof_index)];
         cls_out << "      if (dirty_scalars_.oneof_" << ro.oneof_index << "_active_ != " << fnum
-                << "u) return std::string_view{};\n";
+                << "u) return " << def_view_fn << "();\n";
       }
       cls_out << "      if (!::omnibuf::is_valid_utf8(" << heap_ref
               << ")) return ::omnibuf::Error{\"omnibuf: invalid UTF-8 in WireString\"};\n";
@@ -3067,7 +3475,7 @@ void emit_opaque_class(std::ostringstream& cls_out,
       cls_out << "    const uint8_t ds = ensure_dir_();\n";
       cls_out << "    if (ds == 3u) return ::omnibuf::Error{\"omnibuf: corrupt packet\"};\n";
       cls_out << "    if (ds == 2u) {\n";
-      cls_out << "      if (!dir_has_(" << idx << "u)) return std::string_view{};\n";
+      cls_out << "      if (!dir_has_(" << idx << "u)) return " << def_view_fn << "();\n";
       cls_out << "      const auto sr = ::omnibuf::read_str_slice_fast(raw(), dir_offsets_[" << idx
               << "u]);\n";
       cls_out << "      if (!sr) return ::omnibuf::Error{sr.err};\n";
@@ -3077,13 +3485,13 @@ void emit_opaque_class(std::ostringstream& cls_out,
       emit_try_read_scalar_expr(cls_out);
       cls_out << ";\n";
       cls_out << "    if (!r) return ::omnibuf::Error{r.error()};\n";
-      cls_out << "    return r.value().value_or(std::string_view{});\n";
+      cls_out << "    return r.value().value_or(" << def_view_fn << "());\n";
       cls_out << "  }\n";
       cls_out << "  [[nodiscard]] ::omnibuf::Result<std::string> try_get_" << f.name
               << "() const {\n";
       cls_out << "    auto r = try_get_" << f.name << "_view();\n";
       cls_out << "    if (!r) return ::omnibuf::Error{r.error()};\n";
-      cls_out << "    return std::string(r.value());\n";
+      cls_out << "    return std::string(r.value().data(), r.value().size());\n";
       cls_out << "  }\n";
       cls_out << "  void set_" << f.name << "(std::string v) {\n";
       emit_dirty_oneof_siblings(cls_out, "    ");
@@ -3100,24 +3508,26 @@ void emit_opaque_class(std::ostringstream& cls_out,
       if (is_oneof) {
         const auto& ro = plan.real_oneofs[plan.oneof_idx_to_plan.at(*f.oneof_index)];
         cls_out << "      if (dirty_scalars_.oneof_" << ro.oneof_index << "_active_ != " << fnum
-                << "u) return {};\n";
+                << "u) return " << def_view_fn << "();\n";
       }
       cls_out << "      return " << heap_ref << ";\n";
       cls_out << "    }\n";
       cls_out << "    const uint8_t ds = ensure_dir_();\n";
-      cls_out << "    if (ds == 3u) return {};\n";
+      cls_out << "    if (ds == 3u) return " << def_view_fn << "();\n";
       cls_out << "    if (ds == 2u) {\n";
-      cls_out << "      if (!dir_has_(" << idx << "u)) return {};\n";
+      cls_out << "      if (!dir_has_(" << idx << "u)) return " << def_view_fn << "();\n";
       cls_out << "      const auto br = ::omnibuf::read_len_slice_fast(raw(), dir_offsets_[" << idx
               << "u], 0);\n";
-      cls_out << "      return br ? br.span() : std::span<const uint8_t>{};\n";
+      cls_out << "      return br ? br.span() : " << def_view_fn << "();\n";
       cls_out << "    }\n";
       if (is_oneof) {
-        cls_out << "    return ::omnibuf::read_oneof_bytes_view(raw(), " << fnum << "u, "
-                << oneof_group_ref << ").first;\n";
+        cls_out << "    const auto [sp, ok] = ::omnibuf::read_oneof_bytes_view(raw(), " << fnum
+                << "u, " << oneof_group_ref << ");\n";
       } else {
-        cls_out << "    return ::omnibuf::read_bytes_view(raw(), " << fnum << "u).first;\n";
+        cls_out << "    const auto [sp, ok] = ::omnibuf::read_bytes_view(raw(), " << fnum
+                << "u);\n";
       }
+      cls_out << "    return ok ? sp : " << def_view_fn << "();\n";
       cls_out << "  }\n";
       cls_out << "  [[nodiscard]] std::vector<uint8_t> get_" << f.name << "() const {\n";
       cls_out << "    const auto sp = get_" << f.name << "_view();\n";
@@ -3129,14 +3539,14 @@ void emit_opaque_class(std::ostringstream& cls_out,
       if (is_oneof) {
         const auto& ro = plan.real_oneofs[plan.oneof_idx_to_plan.at(*f.oneof_index)];
         cls_out << "      if (dirty_scalars_.oneof_" << ro.oneof_index << "_active_ != " << fnum
-                << "u) return std::vector<uint8_t>{};\n";
+                << "u) return " << def_fn << "();\n";
       }
       cls_out << "      return " << heap_ref << ";\n";
       cls_out << "    }\n";
       cls_out << "    const uint8_t ds = ensure_dir_();\n";
       cls_out << "    if (ds == 3u) return ::omnibuf::Error{\"omnibuf: corrupt packet\"};\n";
       cls_out << "    if (ds == 2u) {\n";
-      cls_out << "      if (!dir_has_(" << idx << "u)) return std::vector<uint8_t>{};\n";
+      cls_out << "      if (!dir_has_(" << idx << "u)) return " << def_fn << "();\n";
       cls_out << "      const auto br = ::omnibuf::read_len_slice_fast(raw(), dir_offsets_[" << idx
               << "u], 0);\n";
       cls_out << "      if (!br) return ::omnibuf::Error{br.err};\n";
@@ -3146,7 +3556,7 @@ void emit_opaque_class(std::ostringstream& cls_out,
       emit_try_read_scalar_expr(cls_out);
       cls_out << ";\n";
       cls_out << "    if (!r) return ::omnibuf::Error{r.error()};\n";
-      cls_out << "    if (!r.value().has_value()) return std::vector<uint8_t>{};\n";
+      cls_out << "    if (!r.value().has_value()) return " << def_fn << "();\n";
       cls_out << "    return std::vector<uint8_t>(r.value()->begin(), r.value()->end());\n";
       cls_out << "  }\n";
       cls_out << "  void set_" << f.name << "(std::vector<uint8_t> v) {\n";
@@ -3162,15 +3572,14 @@ void emit_opaque_class(std::ostringstream& cls_out,
     if (is_oneof) {
       const auto& ro = plan.real_oneofs[plan.oneof_idx_to_plan.at(*f.oneof_index)];
       cls_out << "      if (dirty_scalars_.oneof_" << ro.oneof_index << "_active_ != " << fnum
-              << "u) return " << scalar_default_literal(f, catalog) << ";\n";
+              << "u) return " << def_fn << "();\n";
     }
     cls_out << "      return " << scalar_ref << ";\n";
     cls_out << "    }\n";
     cls_out << "    const uint8_t ds = ensure_dir_();\n";
-    cls_out << "    if (ds == 3u) return " << scalar_default_literal(f, catalog) << ";\n";
+    cls_out << "    if (ds == 3u) return " << def_fn << "();\n";
     cls_out << "    if (ds == 2u) {\n";
-    cls_out << "      if (!dir_has_(" << idx << "u)) return " << scalar_default_literal(f, catalog)
-            << ";\n";
+    cls_out << "      if (!dir_has_(" << idx << "u)) return " << def_fn << "();\n";
     emit_dir_decode_scalar(cls_out, "      ", false);
     cls_out << "    }\n";
     {
@@ -3179,50 +3588,61 @@ void emit_opaque_class(std::ostringstream& cls_out,
       switch (f.type) {
         case FieldType::Uint32:
         case FieldType::Uint64:
-          cls_out << "    return static_cast<" << cpp_t << ">(" << fn_prefix << "uint(raw(), "
-                  << fnum << "u" << extra_arg << ").first);\n";
+          cls_out << "    const auto [v, ok] = " << fn_prefix << "uint(raw(), " << fnum << "u"
+                  << extra_arg << ");\n";
+          cls_out << "    return ok ? static_cast<" << cpp_t << ">(v) : " << def_fn << "();\n";
           break;
         case FieldType::Int32:
         case FieldType::Sint32:
         case FieldType::Int64:
         case FieldType::Sint64:
-          cls_out << "    return static_cast<" << cpp_t << ">(" << fn_prefix << "sint(raw(), "
-                  << fnum << "u" << extra_arg << ").first);\n";
+          cls_out << "    const auto [v, ok] = " << fn_prefix << "sint(raw(), " << fnum << "u"
+                  << extra_arg << ");\n";
+          cls_out << "    return ok ? static_cast<" << cpp_t << ">(v) : " << def_fn << "();\n";
           break;
         case FieldType::Enum:
-          cls_out << "    return static_cast<" << cpp_t << ">(static_cast<int32_t>(" << fn_prefix
-                  << "sint(raw(), " << fnum << "u" << extra_arg << ").first));\n";
+          cls_out << "    const auto [v, ok] = " << fn_prefix << "sint(raw(), " << fnum << "u"
+                  << extra_arg << ");\n";
+          cls_out << "    return ok ? static_cast<" << cpp_t << ">(static_cast<int32_t>(v)) : "
+                  << def_fn << "();\n";
           break;
         case FieldType::Bool:
-          cls_out << "    return " << fn_prefix << "bool(raw(), " << fnum << "u" << extra_arg
-                  << ").first;\n";
+          cls_out << "    const auto [v, ok] = " << fn_prefix << "bool(raw(), " << fnum << "u"
+                  << extra_arg << ");\n";
+          cls_out << "    return ok ? v : " << def_fn << "();\n";
           break;
         case FieldType::Fixed32:
-          cls_out << "    return " << fn_prefix << "fixed32(raw(), " << fnum << "u" << extra_arg
-                  << ").first;\n";
+          cls_out << "    const auto [v, ok] = " << fn_prefix << "fixed32(raw(), " << fnum << "u"
+                  << extra_arg << ");\n";
+          cls_out << "    return ok ? v : " << def_fn << "();\n";
           break;
         case FieldType::Sfixed32:
-          cls_out << "    return " << fn_prefix << "sfixed32(raw(), " << fnum << "u" << extra_arg
-                  << ").first;\n";
+          cls_out << "    const auto [v, ok] = " << fn_prefix << "sfixed32(raw(), " << fnum << "u"
+                  << extra_arg << ");\n";
+          cls_out << "    return ok ? v : " << def_fn << "();\n";
           break;
         case FieldType::Float:
-          cls_out << "    return " << fn_prefix << "float32(raw(), " << fnum << "u" << extra_arg
-                  << ").first;\n";
+          cls_out << "    const auto [v, ok] = " << fn_prefix << "float32(raw(), " << fnum << "u"
+                  << extra_arg << ");\n";
+          cls_out << "    return ok ? v : " << def_fn << "();\n";
           break;
         case FieldType::Fixed64:
-          cls_out << "    return " << fn_prefix << "fixed64(raw(), " << fnum << "u" << extra_arg
-                  << ").first;\n";
+          cls_out << "    const auto [v, ok] = " << fn_prefix << "fixed64(raw(), " << fnum << "u"
+                  << extra_arg << ");\n";
+          cls_out << "    return ok ? v : " << def_fn << "();\n";
           break;
         case FieldType::Sfixed64:
-          cls_out << "    return " << fn_prefix << "sfixed64(raw(), " << fnum << "u" << extra_arg
-                  << ").first;\n";
+          cls_out << "    const auto [v, ok] = " << fn_prefix << "sfixed64(raw(), " << fnum << "u"
+                  << extra_arg << ");\n";
+          cls_out << "    return ok ? v : " << def_fn << "();\n";
           break;
         case FieldType::Double:
-          cls_out << "    return " << fn_prefix << "float64(raw(), " << fnum << "u" << extra_arg
-                  << ").first;\n";
+          cls_out << "    const auto [v, ok] = " << fn_prefix << "float64(raw(), " << fnum << "u"
+                  << extra_arg << ");\n";
+          cls_out << "    return ok ? v : " << def_fn << "();\n";
           break;
         default:
-          cls_out << "    return " << scalar_default_literal(f, catalog) << ";\n";
+          cls_out << "    return " << def_fn << "();\n";
           break;
       }
     }
@@ -3234,23 +3654,21 @@ void emit_opaque_class(std::ostringstream& cls_out,
     if (is_oneof) {
       const auto& ro = plan.real_oneofs[plan.oneof_idx_to_plan.at(*f.oneof_index)];
       cls_out << "      if (dirty_scalars_.oneof_" << ro.oneof_index << "_active_ != " << fnum
-              << "u) return " << scalar_default_literal(f, catalog) << ";\n";
+              << "u) return " << def_fn << "();\n";
     }
     cls_out << "      return " << scalar_ref << ";\n";
     cls_out << "    }\n";
     cls_out << "    const uint8_t ds = ensure_dir_();\n";
     cls_out << "    if (ds == 3u) return ::omnibuf::Error{\"omnibuf: corrupt packet\"};\n";
     cls_out << "    if (ds == 2u) {\n";
-    cls_out << "      if (!dir_has_(" << idx << "u)) return " << scalar_default_literal(f, catalog)
-            << ";\n";
+    cls_out << "      if (!dir_has_(" << idx << "u)) return " << def_fn << "();\n";
     emit_dir_decode_scalar(cls_out, "      ", true);
     cls_out << "    }\n";
     cls_out << "    auto r = ";
     emit_try_read_scalar_expr(cls_out);
     cls_out << ";\n";
     cls_out << "    if (!r) return ::omnibuf::Error{r.error()};\n";
-    cls_out << "    if (!r.value().has_value()) return " << scalar_default_literal(f, catalog)
-            << ";\n";
+    cls_out << "    if (!r.value().has_value()) return " << def_fn << "();\n";
     if (f.type == FieldType::Enum) {
       cls_out << "    return static_cast<" << cpp_t << ">(static_cast<int32_t>(*r.value()));\n";
     } else {
@@ -3639,6 +4057,9 @@ void emit_view_struct(std::ostringstream& cls_out,
     const std::string fn_prefix = is_oneof ? "::omnibuf::read_oneof_" : "::omnibuf::read_";
     const std::string try_prefix = is_oneof ? "::omnibuf::try_read_oneof_" : "::omnibuf::try_read_";
     const std::string extra_arg = is_oneof ? (", " + oneof_group_ref) : "";
+    const std::string def_fn = default_fn_name(f);
+    const std::string def_view_fn = default_view_fn_name(f);
+    emit_delegating_default_helpers(cls_out, f, rec, catalog, "  ");
 
     if (f.type == FieldType::String) {
       if (is_opt_scalar) {
@@ -3653,17 +4074,33 @@ void emit_view_struct(std::ostringstream& cls_out,
         cls_out << "    return " << try_prefix << "string_view(raw_, " << fnum << "u" << extra_arg
                 << ");\n";
         cls_out << "  }\n";
+        cls_out << "  [[nodiscard]] std::string_view "
+                << safe_join_ident(safe_join_ident("get_", f.name), "_or_default")
+                << "() const {\n";
+        cls_out << "    const auto [sv, ok] = " << fn_prefix << "string_view(raw_, " << fnum << "u"
+                << extra_arg << ");\n";
+        cls_out << "    return ok ? sv : " << def_view_fn << "();\n";
+        cls_out << "  }\n";
+        cls_out << "  [[nodiscard]] ::omnibuf::Result<std::string_view> "
+                << safe_join_ident(safe_join_ident("try_get_", f.name), "_or_default")
+                << "() const {\n";
+        cls_out << "    auto r = " << try_prefix << "string_view(raw_, " << fnum << "u" << extra_arg
+                << ");\n";
+        cls_out << "    if (!r) return ::omnibuf::Error{r.error()};\n";
+        cls_out << "    return r.value().value_or(" << def_view_fn << "());\n";
+        cls_out << "  }\n";
       } else {
         cls_out << "  [[nodiscard]] std::string_view get_" << f.name << "() const {\n";
-        cls_out << "    return " << fn_prefix << "string_view(raw_, " << fnum << "u" << extra_arg
-                << ").first;\n";
+        cls_out << "    const auto [sv, ok] = " << fn_prefix << "string_view(raw_, " << fnum << "u"
+                << extra_arg << ");\n";
+        cls_out << "    return ok ? sv : " << def_view_fn << "();\n";
         cls_out << "  }\n";
         cls_out << "  [[nodiscard]] ::omnibuf::Result<std::string_view> try_get_" << f.name
                 << "() const {\n";
         cls_out << "    auto r = " << try_prefix << "string_view(raw_, " << fnum << "u" << extra_arg
                 << ");\n";
         cls_out << "    if (!r) return ::omnibuf::Error{r.error()};\n";
-        cls_out << "    return r.value().value_or(std::string_view{});\n";
+        cls_out << "    return r.value().value_or(" << def_view_fn << "());\n";
         cls_out << "  }\n";
       }
       continue;
@@ -3682,18 +4119,34 @@ void emit_view_struct(std::ostringstream& cls_out,
         cls_out << "    return " << try_prefix << "bytes_view(raw_, " << fnum << "u" << extra_arg
                 << ");\n";
         cls_out << "  }\n";
+        cls_out << "  [[nodiscard]] std::span<const uint8_t> "
+                << safe_join_ident(safe_join_ident("get_", f.name), "_or_default")
+                << "() const {\n";
+        cls_out << "    const auto [sp, ok] = " << fn_prefix << "bytes_view(raw_, " << fnum << "u"
+                << extra_arg << ");\n";
+        cls_out << "    return ok ? sp : " << def_view_fn << "();\n";
+        cls_out << "  }\n";
+        cls_out << "  [[nodiscard]] ::omnibuf::Result<std::span<const uint8_t>> "
+                << safe_join_ident(safe_join_ident("try_get_", f.name), "_or_default")
+                << "() const {\n";
+        cls_out << "    auto r = " << try_prefix << "bytes_view(raw_, " << fnum << "u" << extra_arg
+                << ");\n";
+        cls_out << "    if (!r) return ::omnibuf::Error{r.error()};\n";
+        cls_out << "    return r.value().value_or(" << def_view_fn << "());\n";
+        cls_out << "  }\n";
       } else {
         cls_out << "  [[nodiscard]] std::span<const uint8_t> get_" << f.name
                 << "() const {\n";
-        cls_out << "    return " << fn_prefix << "bytes_view(raw_, " << fnum << "u" << extra_arg
-                << ").first;\n";
+        cls_out << "    const auto [sp, ok] = " << fn_prefix << "bytes_view(raw_, " << fnum << "u"
+                << extra_arg << ");\n";
+        cls_out << "    return ok ? sp : " << def_view_fn << "();\n";
         cls_out << "  }\n";
         cls_out << "  [[nodiscard]] ::omnibuf::Result<std::span<const uint8_t>> try_get_" << f.name
                 << "() const {\n";
         cls_out << "    auto r = " << try_prefix << "bytes_view(raw_, " << fnum << "u" << extra_arg
                 << ");\n";
         cls_out << "    if (!r) return ::omnibuf::Error{r.error()};\n";
-        cls_out << "    return r.value().value_or(std::span<const uint8_t>{});\n";
+        cls_out << "    return r.value().value_or(" << def_view_fn << "());\n";
         cls_out << "  }\n";
       }
       continue;
@@ -3758,14 +4211,27 @@ void emit_view_struct(std::ostringstream& cls_out,
                 << ">(*r.value())};\n";
       }
       cls_out << "  }\n";
+      cls_out << "  [[nodiscard]] " << cpp_t << " "
+              << safe_join_ident(safe_join_ident("get_", f.name), "_or_default") << "() const {\n";
+      cls_out << "    const auto v = get_" << f.name << "();\n";
+      cls_out << "    return v.has_value() ? *v : " << def_fn << "();\n";
+      cls_out << "  }\n";
+      cls_out << "  [[nodiscard]] ::omnibuf::Result<" << cpp_t << "> "
+              << safe_join_ident(safe_join_ident("try_get_", f.name), "_or_default")
+              << "() const {\n";
+      cls_out << "    auto r = try_get_" << f.name << "();\n";
+      cls_out << "    if (!r) return ::omnibuf::Error{r.error()};\n";
+      cls_out << "    return r.value().has_value() ? *r.value() : " << def_fn << "();\n";
+      cls_out << "  }\n";
     } else {
       cls_out << "  [[nodiscard]] " << cpp_t << " get_" << f.name << "() const {\n";
+      cls_out << "    const auto [v, ok] = " << fn_prefix << rsuf << "(raw_, " << fnum << "u"
+              << extra_arg << ");\n";
       if (f.type == FieldType::Enum) {
-        cls_out << "    return static_cast<" << cpp_t << ">(static_cast<int32_t>(" << fn_prefix
-                << rsuf << "(raw_, " << fnum << "u" << extra_arg << ").first));\n";
+        cls_out << "    return ok ? static_cast<" << cpp_t << ">(static_cast<int32_t>(v)) : "
+                << def_fn << "();\n";
       } else {
-        cls_out << "    return static_cast<" << cpp_t << ">(" << fn_prefix << rsuf << "(raw_, "
-                << fnum << "u" << extra_arg << ").first);\n";
+        cls_out << "    return ok ? static_cast<" << cpp_t << ">(v) : " << def_fn << "();\n";
       }
       cls_out << "  }\n";
       cls_out << "  [[nodiscard]] ::omnibuf::Result<" << cpp_t << "> try_get_" << f.name
@@ -3773,8 +4239,7 @@ void emit_view_struct(std::ostringstream& cls_out,
       cls_out << "    auto r = " << try_prefix << rsuf << "(raw_, " << fnum << "u" << extra_arg
               << ");\n";
       cls_out << "    if (!r) return ::omnibuf::Error{r.error()};\n";
-      cls_out << "    if (!r.value().has_value()) return " << scalar_default_literal(f, catalog)
-              << ";\n";
+      cls_out << "    if (!r.value().has_value()) return " << def_fn << "();\n";
       if (f.type == FieldType::Enum) {
         cls_out << "    return static_cast<" << cpp_t << ">(static_cast<int32_t>(*r.value()));\n";
       } else {

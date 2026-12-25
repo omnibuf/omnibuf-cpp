@@ -1,0 +1,15 @@
+syntax = "proto2";
+
+package omnibuf.editions.legacy;
+
+enum LegacyNonZeroClosed {
+  LEGACY_CLOSED_START = 7;
+  LEGACY_CLOSED_NEG = -5;
+  LEGACY_CLOSED_ZERO = 0;
+}
+
+enum LegacyZeroClosed {
+  LEGACY_MAP_ZERO = 0;
+  LEGACY_MAP_ONE = 1;
+  LEGACY_MAP_NEG = -6;
+}

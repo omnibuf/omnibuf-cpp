@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -534,11 +536,309 @@ inline void write_pb_string_field(std::vector<uint8_t>& out,
 
 }  // namespace detail
 
+using ScalarValue = std::variant<bool,
+                                 uint32_t,
+                                 uint64_t,
+                                 int32_t,
+                                 int64_t,
+                                 float,
+                                 double,
+                                 std::string,
+                                 std::vector<uint8_t>>;
+
 [[nodiscard]] inline std::string_view trim_proto_leading_dot(std::string_view s) noexcept {
   if (!s.empty() && s.front() == '.') {
     s.remove_prefix(1);
   }
   return s;
+}
+
+[[nodiscard]] inline Result<std::vector<uint8_t>> unescape_proto_bytes_default(
+    std::string_view src) {
+  std::vector<uint8_t> out;
+  out.reserve(src.size());
+  size_t i = 0;
+  while (i < src.size()) {
+    if (src[i] != '\\') {
+      out.push_back(static_cast<uint8_t>(src[i]));
+      ++i;
+      continue;
+    }
+    ++i;
+    if (i >= src.size()) {
+      return Error{"omnibuf::proto: truncated escape in bytes default value"};
+    }
+    const char c = src[i];
+    switch (c) {
+      case 'a':
+        out.push_back(0x07u);
+        ++i;
+        break;
+      case 'b':
+        out.push_back(0x08u);
+        ++i;
+        break;
+      case 'f':
+        out.push_back(0x0Cu);
+        ++i;
+        break;
+      case 'n':
+        out.push_back(0x0Au);
+        ++i;
+        break;
+      case 'r':
+        out.push_back(0x0Du);
+        ++i;
+        break;
+      case 't':
+        out.push_back(0x09u);
+        ++i;
+        break;
+      case 'v':
+        out.push_back(0x0Bu);
+        ++i;
+        break;
+      case '\\':
+        out.push_back(static_cast<uint8_t>('\\'));
+        ++i;
+        break;
+      case '\'':
+        out.push_back(static_cast<uint8_t>('\''));
+        ++i;
+        break;
+      case '"':
+        out.push_back(static_cast<uint8_t>('"'));
+        ++i;
+        break;
+      case '?':
+        out.push_back(static_cast<uint8_t>('?'));
+        ++i;
+        break;
+      case '0':
+      case '1':
+      case '2':
+      case '3':
+      case '4':
+      case '5':
+      case '6':
+      case '7': {
+        uint32_t val = 0;
+        size_t digits = 0;
+        while (digits < 3 && i < src.size() && src[i] >= '0' && src[i] <= '7') {
+          val = (val << 3) | static_cast<uint32_t>(src[i] - '0');
+          ++i;
+          ++digits;
+        }
+        if (val > 0xFFu) {
+          return Error{"omnibuf::proto: octal escape out of byte range in bytes default value"};
+        }
+        out.push_back(static_cast<uint8_t>(val));
+        break;
+      }
+      case 'x':
+      case 'X': {
+        ++i;
+        uint32_t val = 0;
+        size_t digits = 0;
+        while (digits < 2 && i < src.size()) {
+          const char hc = src[i];
+          uint32_t d = 0;
+          if (hc >= '0' && hc <= '9') {
+            d = static_cast<uint32_t>(hc - '0');
+          } else if (hc >= 'a' && hc <= 'f') {
+            d = static_cast<uint32_t>(hc - 'a' + 10);
+          } else if (hc >= 'A' && hc <= 'F') {
+            d = static_cast<uint32_t>(hc - 'A' + 10);
+          } else {
+            break;
+          }
+          val = (val << 4) | d;
+          ++i;
+          ++digits;
+        }
+        if (digits == 0) {
+          return Error{"omnibuf::proto: invalid hex escape in bytes default value"};
+        }
+        out.push_back(static_cast<uint8_t>(val));
+        break;
+      }
+      default:
+        return Error{"omnibuf::proto: unsupported escape sequence in bytes default value"};
+    }
+  }
+  return out;
+}
+
+namespace detail {
+
+template <typename IntT>
+[[nodiscard]] inline Result<IntT> parse_int_default(std::string_view sv) {
+  if (sv.empty()) {
+    return IntT{0};
+  }
+  if (sv.front() == '+') {
+    sv.remove_prefix(1);
+    if (sv.empty() || sv.front() == '-' || sv.front() == '+') {
+      return Error{"omnibuf::proto: invalid integer default value"};
+    }
+  }
+  IntT val = 0;
+  const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val, 10);
+  if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+    return Error{"omnibuf::proto: invalid or out-of-range integer default value"};
+  }
+  return val;
+}
+
+[[nodiscard]] inline bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    const unsigned char ca = static_cast<unsigned char>(a[i]);
+    const unsigned char cb = static_cast<unsigned char>(b[i]);
+    if (std::tolower(ca) != std::tolower(cb)) return false;
+  }
+  return true;
+}
+
+template <typename FloatT>
+[[nodiscard]] inline Result<FloatT> parse_float_default(std::string_view sv) {
+  if (sv.empty()) {
+    return FloatT{0};
+  }
+  for (char c : sv) {
+    if (std::isspace(static_cast<unsigned char>(c))) {
+      return Error{"omnibuf::proto: invalid whitespace in float default value"};
+    }
+  }
+  if (iequals_ascii(sv, "inf") || iequals_ascii(sv, "+inf") || iequals_ascii(sv, "infinity") ||
+      iequals_ascii(sv, "+infinity")) {
+    return std::numeric_limits<FloatT>::infinity();
+  }
+  if (iequals_ascii(sv, "-inf") || iequals_ascii(sv, "-infinity")) {
+    return -std::numeric_limits<FloatT>::infinity();
+  }
+  if (iequals_ascii(sv, "nan") || iequals_ascii(sv, "+nan")) {
+    return std::numeric_limits<FloatT>::quiet_NaN();
+  }
+  if (iequals_ascii(sv, "-nan")) {
+    return std::copysign(std::numeric_limits<FloatT>::quiet_NaN(), FloatT{-1});
+  }
+  if (sv.back() == 'f' || sv.back() == 'F') {
+    sv.remove_suffix(1);
+  }
+  if (sv.empty()) {
+    return Error{"omnibuf::proto: invalid float default value"};
+  }
+  for (char c : sv) {
+    if (c == 'x' || c == 'X') {
+      return Error{"omnibuf::proto: hex float default values are not supported"};
+    }
+  }
+  std::string tmp(sv);
+  char* end = nullptr;
+  errno = 0;
+  FloatT val{};
+  if constexpr (std::is_same_v<FloatT, float>) {
+    val = std::strtof(tmp.c_str(), &end);
+  } else {
+    val = std::strtod(tmp.c_str(), &end);
+  }
+  if (end != tmp.c_str() + tmp.size()) {
+    return Error{"omnibuf::proto: invalid float default value"};
+  }
+  if (errno == ERANGE && std::isinf(val)) {
+    return Error{"omnibuf::proto: float default value out of range"};
+  }
+  if (val == FloatT{0} && tmp.front() == '-') {
+    val = std::copysign(FloatT{0}, FloatT{-1});
+  }
+  return val;
+}
+
+}  // namespace detail
+
+[[nodiscard]] inline Result<ScalarValue> parse_scalar_default(
+    const FieldDescriptorProto& f,
+    const EnumDescriptorProto* enum_desc = nullptr) {
+  switch (f.type) {
+    case FieldType::Bool:
+      if (f.default_value.empty() || f.default_value == "false") {
+        return ScalarValue{false};
+      }
+      if (f.default_value == "true") {
+        return ScalarValue{true};
+      }
+      return Error{"omnibuf::proto: invalid bool default value"};
+    case FieldType::Int32:
+    case FieldType::Sint32:
+    case FieldType::Sfixed32: {
+      auto r = detail::parse_int_default<int32_t>(f.default_value);
+      if (!r) return Error{r.error()};
+      return ScalarValue{r.value()};
+    }
+    case FieldType::Int64:
+    case FieldType::Sint64:
+    case FieldType::Sfixed64: {
+      auto r = detail::parse_int_default<int64_t>(f.default_value);
+      if (!r) return Error{r.error()};
+      return ScalarValue{r.value()};
+    }
+    case FieldType::Uint32:
+    case FieldType::Fixed32: {
+      auto r = detail::parse_int_default<uint32_t>(f.default_value);
+      if (!r) return Error{r.error()};
+      return ScalarValue{r.value()};
+    }
+    case FieldType::Uint64:
+    case FieldType::Fixed64: {
+      auto r = detail::parse_int_default<uint64_t>(f.default_value);
+      if (!r) return Error{r.error()};
+      return ScalarValue{r.value()};
+    }
+    case FieldType::Float: {
+      auto r = detail::parse_float_default<float>(f.default_value);
+      if (!r) return Error{r.error()};
+      return ScalarValue{r.value()};
+    }
+    case FieldType::Double: {
+      auto r = detail::parse_float_default<double>(f.default_value);
+      if (!r) return Error{r.error()};
+      return ScalarValue{r.value()};
+    }
+    case FieldType::String: {
+      if (!is_valid_utf8(f.default_value)) {
+        return Error{"omnibuf::proto: string default value contains invalid UTF-8"};
+      }
+      return ScalarValue{f.default_value};
+    }
+    case FieldType::Bytes: {
+      auto r = unescape_proto_bytes_default(f.default_value);
+      if (!r) return Error{r.error()};
+      return ScalarValue{std::move(r.value())};
+    }
+    case FieldType::Enum: {
+      if (f.default_value.empty()) {
+        if (enum_desc != nullptr && enum_desc->is_closed && !enum_desc->values.empty()) {
+          return ScalarValue{enum_desc->values.front().number};
+        }
+        return ScalarValue{int32_t{0}};
+      }
+      if (enum_desc != nullptr) {
+        for (const auto& ev : enum_desc->values) {
+          if (ev.name == f.default_value) {
+            return ScalarValue{ev.number};
+          }
+        }
+      }
+      auto num_r = detail::parse_int_default<int32_t>(f.default_value);
+      if (num_r) {
+        return ScalarValue{num_r.value()};
+      }
+      return Error{"omnibuf::proto: unknown enum default value: " + f.default_value};
+    }
+    default:
+      return Error{"omnibuf::proto: default values are not supported for non-scalar fields"};
+  }
 }
 
 [[nodiscard]] inline bool is_zero_float_default(std::string_view sv) noexcept {
@@ -635,11 +935,11 @@ inline Result<void> resolve_edition_message_impl(
   const std::string full = scope_prefix.empty() ? msg.name : (scope_prefix + "." + msg.name);
   const auto features = parent.inherit(msg.features);
   for (auto& e : msg.enum_types) {
-    if (features.inherit(e.features).enum_type != 1) {
-      e.is_closed = true;
-      return Error{"omnibuf: editions CLOSED enums are not supported"};
+    const uint32_t et = features.inherit(e.features).enum_type;
+    if (et != 1 && et != 2) {
+      return Error{"omnibuf: unsupported editions enum_type"};
     }
-    e.is_closed = false;
+    e.is_closed = (et == 2);
   }
   std::unordered_map<std::string, EditionFeatures> map_field_features;
   for (auto& f : msg.fields) {
@@ -672,16 +972,22 @@ inline Result<void> resolve_edition_message_impl(
     }
     if (f.type == FieldType::Group) f.type = FieldType::Message;
     if (!f.default_value.empty()) {
+      const bool explicit_presence = f.oneof_index.has_value() || resolved.presence == 1;
+      if (!explicit_presence || f.label == FieldLabel::Repeated || f.type == FieldType::Message ||
+          msg.map_entry) {
+        return Error{
+            "omnibuf: editions default values are only supported on explicit-presence scalar and enum fields"};
+      }
       if (f.type == FieldType::Enum) {
-        if (f.default_value != "0") {
-          const std::string target(trim_proto_leading_dot(f.type_name));
-          auto it = local_enums.find(target);
-          if (it != local_enums.end() && !is_zero_enum_default(f.default_value, it->second)) {
-            return Error{"omnibuf: editions custom default values are not supported"};
-          }
+        const std::string target(trim_proto_leading_dot(f.type_name));
+        auto it = local_enums.find(target);
+        if (it != local_enums.end()) {
+          auto def_r = parse_scalar_default(f, it->second);
+          if (!def_r) return Error{def_r.error()};
         }
-      } else if (!is_zero_scalar_default(f)) {
-        return Error{"omnibuf: editions custom default values are not supported"};
+      } else {
+        auto def_r = parse_scalar_default(f, nullptr);
+        if (!def_r) return Error{def_r.error()};
       }
     }
     if (!f.oneof_index && f.label != FieldLabel::Repeated && !msg.map_entry &&
@@ -741,11 +1047,11 @@ inline Result<void> resolve_edition_file(FileDescriptorProto& file) {
   const auto features = EditionFeatures{1, 1, 1, 2, 1, 1}.inherit(file.features);
   std::unordered_map<std::string, const EnumDescriptorProto*> local_enums;
   for (auto& e : file.enum_types) {
-    if (features.inherit(e.features).enum_type != 1) {
-      e.is_closed = true;
-      return Error{"omnibuf: editions CLOSED enums are not supported"};
+    const uint32_t et = features.inherit(e.features).enum_type;
+    if (et != 1 && et != 2) {
+      return Error{"omnibuf: unsupported editions enum_type"};
     }
-    e.is_closed = false;
+    e.is_closed = (et == 2);
     const std::string full = file.package.empty() ? e.name : (file.package + "." + e.name);
     local_enums[full] = &e;
   }
@@ -932,10 +1238,14 @@ struct FieldDesc {
   bool is_repeated = false;
   bool is_map = false;
   bool has_explicit_presence = false;
+  bool is_closed_enum = false;
   std::optional<uint32_t> real_oneof_index;
   FieldType map_key_type = FieldType::String;
   FieldType map_val_type = FieldType::Uint64;
   const MessageDescriptor* message_desc = nullptr;
+  ScalarValue default_value{uint32_t{0}};
+
+  [[nodiscard]] const ScalarValue& default_scalar() const noexcept { return default_value; }
 };
 
 struct MessageDescriptor {
@@ -943,6 +1253,11 @@ struct MessageDescriptor {
   std::string short_name;
   std::vector<FieldDesc> fields;
   std::unordered_map<uint32_t, size_t> field_index_by_number;
+
+  [[nodiscard]] const FieldDesc* find_field(uint32_t number) const noexcept {
+    auto it = field_index_by_number.find(number);
+    return (it != field_index_by_number.end()) ? &fields[it->second] : nullptr;
+  }
 };
 
 [[nodiscard]] inline Result<uint8_t> proto_type_to_wire_type(FieldType t) {
@@ -983,16 +1298,6 @@ struct MessageDescriptor {
 
 class DynamicMessage;
 
-using ScalarValue = std::variant<bool,
-                                 uint32_t,
-                                 uint64_t,
-                                 int32_t,
-                                 int64_t,
-                                 float,
-                                 double,
-                                 std::string,
-                                 std::vector<uint8_t>>;
-
 struct MapKey {
   std::variant<bool, uint64_t, int64_t, std::string> key;
 
@@ -1016,6 +1321,32 @@ class DynamicMessage {
 
   std::map<uint32_t, FieldValue>& mutable_fields() noexcept { return fields_; }
   const std::map<uint32_t, FieldValue>& fields() const noexcept { return fields_; }
+
+  [[nodiscard]] bool has_field(uint32_t field_num) const noexcept {
+    auto it = fields_.find(field_num);
+    return it != fields_.end() && it->second.present;
+  }
+
+  [[nodiscard]] const ScalarValue& get_scalar(const FieldDesc& fd) const noexcept {
+    auto it = fields_.find(fd.number);
+    if (it != fields_.end() && it->second.present) {
+      return it->second.scalar;
+    }
+    return fd.default_value;
+  }
+
+  [[nodiscard]] Result<ScalarValue> get_scalar(const MessageDescriptor& md,
+                                               uint32_t field_num) const {
+    const FieldDesc* fd = md.find_field(field_num);
+    if (fd == nullptr) {
+      return Error{"omnibuf::proto: unknown field number"};
+    }
+    return get_scalar(*fd);
+  }
+
+  static const ScalarValue& default_scalar(const FieldDesc& fd) noexcept {
+    return fd.default_value;
+  }
 
   static ScalarValue default_scalar(FieldType t) {
     switch (t) {
@@ -1068,7 +1399,6 @@ class DescriptorPool {
       bool is_edition = false;
     };
     std::unordered_map<std::string, RawEntry> raw_map;
-    std::unordered_map<std::string, const EnumDescriptorProto*> enum_map;
 
     auto register_rec = [&](auto& self,
                             const std::string& prefix,
@@ -1078,7 +1408,7 @@ class DescriptorPool {
       const std::string full = prefix.empty() ? d.name : (prefix + "." + d.name);
       raw_map[full] = RawEntry{d, syntax, is_edition};
       for (const auto& e : d.enum_types) {
-        enum_map[full + "." + e.name] = &e;
+        enums_[full + "." + e.name] = e;
       }
       if (!d.map_entry && messages_.find(full) == messages_.end()) {
         auto md = std::make_unique<MessageDescriptor>();
@@ -1101,7 +1431,7 @@ class DescriptorPool {
       const bool is_edition = (file.edition != 0);
       for (const auto& e : file.enum_types) {
         const std::string e_full = file.package.empty() ? e.name : (file.package + "." + e.name);
-        enum_map[e_full] = &e;
+        enums_[e_full] = e;
       }
       for (const auto& msg : file.message_types) {
         register_rec(register_rec, file.package, msg, file.syntax, is_edition);
@@ -1155,22 +1485,6 @@ class DescriptorPool {
         if (is_proto2 && !f.default_value.empty()) {
           return Error{"omnibuf::proto: proto2 custom default values are not supported"};
         }
-        if (is_edition) {
-          if (f.type == FieldType::Enum) {
-            auto eit = enum_map.find(clean_name(f.type_name));
-            if (eit != enum_map.end() && eit->second->is_closed) {
-              return Error{"omnibuf: editions CLOSED enums are not supported"};
-            }
-            if (!f.default_value.empty()) {
-              const EnumDescriptorProto* ed = (eit != enum_map.end()) ? eit->second : nullptr;
-              if (!is_zero_enum_default(f.default_value, ed)) {
-                return Error{"omnibuf: editions custom default values are not supported"};
-              }
-            }
-          } else if (!f.default_value.empty() && !is_zero_scalar_default(f)) {
-            return Error{"omnibuf: editions custom default values are not supported"};
-          }
-        }
         FieldDesc fd;
         fd.number = f.number;
         fd.name = f.name;
@@ -1185,6 +1499,37 @@ class DescriptorPool {
             has_real_oneof ||
             (!fd.is_repeated &&
              (f.type == FieldType::Message || f.proto3_optional || is_proto2));
+
+        if (f.type == FieldType::Enum) {
+          auto eit = enums_.find(clean_name(f.type_name));
+          const EnumDescriptorProto* ed = (eit != enums_.end()) ? &eit->second : nullptr;
+          fd.is_closed_enum = (ed != nullptr && ed->is_closed);
+          if (!fd.is_repeated) {
+            if (!f.default_value.empty() && !fd.has_explicit_presence) {
+              return Error{
+                  "omnibuf::proto: default values are only supported on explicit-presence scalar and enum fields"};
+            }
+            auto def_r = parse_scalar_default(f, ed);
+            if (!def_r) return Error{def_r.error()};
+            fd.default_value = std::move(def_r.value());
+          } else if (!f.default_value.empty()) {
+            return Error{"omnibuf::proto: repeated fields cannot have default values"};
+          }
+        } else if (f.type != FieldType::Message) {
+          if (!fd.is_repeated) {
+            if (!f.default_value.empty() && !fd.has_explicit_presence) {
+              return Error{
+                  "omnibuf::proto: default values are only supported on explicit-presence scalar and enum fields"};
+            }
+            auto def_r = parse_scalar_default(f, nullptr);
+            if (!def_r) return Error{def_r.error()};
+            fd.default_value = std::move(def_r.value());
+          } else if (!f.default_value.empty()) {
+            return Error{"omnibuf::proto: repeated fields cannot have default values"};
+          }
+        } else if (!f.default_value.empty()) {
+          return Error{"omnibuf::proto: message fields cannot have default values"};
+        }
 
         if (f.type == FieldType::Message) {
           const std::string target_name = clean_name(f.type_name);
@@ -1203,10 +1548,10 @@ class DescriptorPool {
               if (mf.number == 2 && mf.has_type) {
                 fd.map_val_type = mf.type;
                 has_v = true;
-                if (is_edition && mf.type == FieldType::Enum) {
-                  auto eit = enum_map.find(clean_name(mf.type_name));
-                  if (eit != enum_map.end() && eit->second->is_closed) {
-                    return Error{"omnibuf: editions CLOSED enums are not supported"};
+                if (mf.type == FieldType::Enum) {
+                  auto eit = enums_.find(clean_name(mf.type_name));
+                  if (eit != enums_.end() && eit->second.is_closed) {
+                    fd.is_closed_enum = true;
                   }
                 }
                 if (mf.type == FieldType::Message) {
@@ -1266,6 +1611,7 @@ class DescriptorPool {
 
  private:
   std::unordered_map<std::string, std::unique_ptr<MessageDescriptor>> messages_;
+  std::unordered_map<std::string, EnumDescriptorProto> enums_;
 };
 
 namespace detail {
@@ -1666,8 +2012,7 @@ struct DecodedMapKey {
       continue;
     }
 
-    const ScalarValue default_val = DynamicMessage::default_scalar(fd.type);
-    const ScalarValue& val = has ? it->second.scalar : default_val;
+    const ScalarValue& val = has ? it->second.scalar : fd.default_value;
     if (fd.type == FieldType::Bool) {
       append_tag(dst, fd.number, std::get<bool>(val) ? WireBoolTrue : WireBoolFalse);
     } else {

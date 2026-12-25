@@ -198,16 +198,20 @@ if(OMNIBUF_BUILD_TESTS)
     set(OMNIBUF_EDITIONS_FDS "${OMNIBUF_EDITIONS_GEN_DIR}/editions.fds.pb")
     set(OMNIBUF_EDITIONS_PROTO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tests/testdata")
     set(OMNIBUF_EDITIONS_PROTOS
+      "${OMNIBUF_EDITIONS_PROTO_DIR}/legacy_closed_enum.proto"
       "${OMNIBUF_EDITIONS_PROTO_DIR}/editions_2023.proto"
       "${OMNIBUF_EDITIONS_PROTO_DIR}/editions_2023_implicit.proto"
       "${OMNIBUF_EDITIONS_PROTO_DIR}/editions_2024.proto"
       "${OMNIBUF_EDITIONS_PROTO_DIR}/editions_2026.proto"
+      "${OMNIBUF_EDITIONS_PROTO_DIR}/editions_closed_defaults.proto"
     )
     set(OMNIBUF_EDITIONS_HEADERS
+      "${OMNIBUF_EDITIONS_GEN_DIR}/legacy_closed_enum.omnibuf.pb.hpp"
       "${OMNIBUF_EDITIONS_GEN_DIR}/editions_2023.omnibuf.pb.hpp"
       "${OMNIBUF_EDITIONS_GEN_DIR}/editions_2023_implicit.omnibuf.pb.hpp"
       "${OMNIBUF_EDITIONS_GEN_DIR}/editions_2024.omnibuf.pb.hpp"
       "${OMNIBUF_EDITIONS_GEN_DIR}/editions_2026.omnibuf.pb.hpp"
+      "${OMNIBUF_EDITIONS_GEN_DIR}/editions_closed_defaults.omnibuf.pb.hpp"
     )
     add_custom_command(
       OUTPUT ${OMNIBUF_EDITIONS_HEADERS} "${OMNIBUF_EDITIONS_FDS}"
