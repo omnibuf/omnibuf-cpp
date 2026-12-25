@@ -565,6 +565,87 @@ void test_fast_writer_dtor_and_rollback_no_alloc_when_shrunk() {
   EXPECT(buf.empty());
 }
 
+void test_utf8_simd_matches_reference() {
+  auto check = [](std::span<const uint8_t> b) {
+    const bool want = omnibuf::detail::is_valid_utf8_scalar(b.data(), b.size());
+    const bool got = omnibuf::is_valid_utf8(b);
+    EXPECT_MSG(got == want, "SIMD is_valid_utf8 diverged from scalar reference");
+  };
+
+  check({});
+  const std::vector<std::string> suffixes = {
+      "\xC3\xA9",          // é
+      "\xE4\xB8\x96\xE7\x95\x8C",  // 世界
+      "\xF0\x9F\x9A\x80",  // 🚀
+      "\xC0\x80",          // overlong 2-byte
+      "\xED\xA0\x80",      // surrogate
+      "\xED\xBF\xBF",      // surrogate end
+      "\xF0\x80\x80\x80",  // overlong 4-byte
+      "\xF4\x90\x80\x80",  // > U+10FFFF
+      "\xE2\x82",          // truncated 3-byte
+      "\xF0\x9F\x9A",      // truncated 4-byte
+  };
+
+  for (size_t n = 0; n <= 272; ++n) {
+    std::vector<uint8_t> buf(n, static_cast<uint8_t>('a'));
+    check(buf);
+    if (n <= 144) {
+      for (size_t i = 0; i < n; ++i) {
+        for (uint32_t c = 0x80u; c <= 0xFFu; ++c) {
+          buf[i] = static_cast<uint8_t>(c);
+          check(buf);
+        }
+        buf[i] = static_cast<uint8_t>('a');
+      }
+    }
+    for (const auto& s : suffixes) {
+      std::vector<uint8_t> a = buf;
+      a.insert(a.end(), s.begin(), s.end());
+      check(a);
+      std::vector<uint8_t> p(s.begin(), s.end());
+      p.insert(p.end(), buf.begin(), buf.end());
+      check(p);
+    }
+  }
+
+  // Chunk boundaries (16, 32, 64, 128, 256) with valid, invalid, and truncated sequences.
+  const std::vector<std::string> boundary_seqs = {
+      "\xC3\xA9", "\xE4\xB8\x96\xE7\x95\x8C", "\xF0\x9F\x9A\x80",
+      "\xC3", "\xE4\xB8", "\xF0\x9F\x9A",
+      "\xED\xA0\x80", "\xF4\x90\x80\x80", "\xC0\x80", "\xE0\x80\x80", "\xF0\x80\x80\x80",
+  };
+  for (size_t boundary : {size_t{16}, size_t{32}, size_t{64}, size_t{128}, size_t{256}}) {
+    for (const auto& seq : boundary_seqs) {
+      for (int shift = -4; shift <= 4; ++shift) {
+        if (shift < 0 && boundary < static_cast<size_t>(-shift)) continue;
+        const size_t pos = static_cast<size_t>(static_cast<ptrdiff_t>(boundary) + shift);
+        std::vector<uint8_t> buf(pos, static_cast<uint8_t>('a'));
+        buf.insert(buf.end(), seq.begin(), seq.end());
+        check(buf);
+        buf.insert(buf.end(), 64, static_cast<uint8_t>('b'));
+        check(buf);
+      }
+    }
+  }
+
+  // Pseudo-random fuzz corpus
+  uint64_t state = 0x9E3779B97F4A7C15ULL;
+  auto next_u64 = [&]() {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return state;
+  };
+  for (int iter = 0; iter < 2000; ++iter) {
+    const size_t len = static_cast<size_t>(next_u64() % 2048);
+    std::vector<uint8_t> buf(len);
+    for (uint8_t& byte : buf) {
+      byte = static_cast<uint8_t>(next_u64() & 0xFFu);
+    }
+    check(buf);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -581,6 +662,7 @@ int main() {
   RUN_CASE(test_schema_meta_repeated_children_recursive_merge);
   RUN_CASE(test_result_value_throws_on_error);
   RUN_CASE(test_fast_writer_dtor_and_rollback_no_alloc_when_shrunk);
+  RUN_CASE(test_utf8_simd_matches_reference);
 
   std::printf("\nWire & Traits Test Summary: %d passed, %d failed\n", omnibuf_test::g_passed,
               omnibuf_test::g_failed);
