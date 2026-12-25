@@ -781,10 +781,15 @@ struct SliceStep {
         return Error{"omnibuf: total decoded elements exceed max_total_elements"};
       }
       size_t p = hdr.pos;
+      const bool ascii_fast = (hdr.key_wt == WireString || hdr.val_wt == WireString) &&
+                              hdr.count >= 4 && body.size() - p >= 32 &&
+                              detail::is_ascii_simd(body.data() + p, body.size() - p);
+      const uint8_t eff_key_wt = (ascii_fast && hdr.key_wt == WireString) ? WireBytes : hdr.key_wt;
+      const uint8_t eff_val_wt = (ascii_fast && hdr.val_wt == WireString) ? WireBytes : hdr.val_wt;
       for (size_t i = 0; i < hdr.count; ++i) {
-        auto k_res = validate_container_entry(body, p, hdr.key_wt, depth + 1, state);
+        auto k_res = validate_container_entry(body, p, eff_key_wt, depth + 1, state);
         if (!k_res) return Error{k_res.error()};
-        auto v_res = validate_container_entry(body, k_res.value(), hdr.val_wt, depth + 1, state);
+        auto v_res = validate_container_entry(body, k_res.value(), eff_val_wt, depth + 1, state);
         if (!v_res) return Error{v_res.error()};
         p = v_res.value();
       }
