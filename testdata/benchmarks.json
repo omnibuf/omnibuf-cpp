@@ -13,35 +13,35 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 170,
-          "opsPerSec": 5894121,
+          "nsPerOp": 172,
+          "opsPerSec": 5801925,
           "wireBytes": 366,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "OmniBuf (C++ Struct)",
-          "nsPerOp": 204,
-          "opsPerSec": 4903416,
+          "nsPerOp": 202,
+          "opsPerSec": 4941278,
           "wireBytes": 366,
           "highlight": true
         },
         {
           "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 212,
-          "opsPerSec": 4720992,
+          "nsPerOp": 214,
+          "opsPerSec": 4662316,
           "wireBytes": 341
         },
         {
           "name": "Protobuf (libprotobuf)",
-          "nsPerOp": 246,
-          "opsPerSec": 4061504,
+          "nsPerOp": 248,
+          "opsPerSec": 4029801,
           "wireBytes": 341
         },
         {
           "name": "JSON",
-          "nsPerOp": 471,
-          "opsPerSec": 2124742,
+          "nsPerOp": 513,
+          "opsPerSec": 1948506,
           "wireBytes": 803
         }
       ]
@@ -53,31 +53,31 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 328,
-          "opsPerSec": 3045502,
+          "nsPerOp": 336,
+          "opsPerSec": 2980586,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "OmniBuf (C++ Struct)",
-          "nsPerOp": 376,
-          "opsPerSec": 2661005,
+          "nsPerOp": 380,
+          "opsPerSec": 2631312,
           "highlight": true
         },
         {
           "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 430,
-          "opsPerSec": 2324200
+          "nsPerOp": 434,
+          "opsPerSec": 2301659
         },
         {
           "name": "Protobuf (libprotobuf)",
-          "nsPerOp": 828,
-          "opsPerSec": 1207868
+          "nsPerOp": 839,
+          "opsPerSec": 1191915
         },
         {
           "name": "JSON",
-          "nsPerOp": 1135,
-          "opsPerSec": 880774
+          "nsPerOp": 1181,
+          "opsPerSec": 846598
         }
       ]
     },
@@ -88,25 +88,25 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 109,
-          "opsPerSec": 9175814,
+          "nsPerOp": 99,
+          "opsPerSec": 10122182,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 434,
-          "opsPerSec": 2303174
+          "nsPerOp": 438,
+          "opsPerSec": 2284416
         },
         {
           "name": "Protobuf (libprotobuf)",
-          "nsPerOp": 836,
-          "opsPerSec": 1196678
+          "nsPerOp": 851,
+          "opsPerSec": 1175396
         },
         {
           "name": "JSON",
-          "nsPerOp": 1139,
-          "opsPerSec": 877931
+          "nsPerOp": 1145,
+          "opsPerSec": 873139
         }
       ]
     },
@@ -117,25 +117,25 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 304,
-          "opsPerSec": 3285750,
+          "nsPerOp": 298,
+          "opsPerSec": 3350768,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 650,
-          "opsPerSec": 1538770
+          "nsPerOp": 657,
+          "opsPerSec": 1522861
         },
         {
           "name": "Protobuf (libprotobuf)",
-          "nsPerOp": 1090,
-          "opsPerSec": 917330
+          "nsPerOp": 1101,
+          "opsPerSec": 907908
         },
         {
           "name": "JSON",
-          "nsPerOp": 1611,
-          "opsPerSec": 620763
+          "nsPerOp": 1629,
+          "opsPerSec": 613773
         }
       ]
     },
@@ -146,35 +146,35 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 1440,
-          "opsPerSec": 694416,
+          "nsPerOp": 1343,
+          "opsPerSec": 744334,
           "wireBytes": 39256,
           "highlight": true,
           "baseline": true
         },
         {
-          "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 1449,
-          "opsPerSec": 690099,
-          "wireBytes": 39227
-        },
-        {
           "name": "OmniBuf (C++ Struct)",
-          "nsPerOp": 1516,
-          "opsPerSec": 659442,
+          "nsPerOp": 1425,
+          "opsPerSec": 701592,
           "wireBytes": 39256,
           "highlight": true
         },
         {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 1517,
+          "opsPerSec": 659118,
+          "wireBytes": 39227
+        },
+        {
           "name": "Protobuf (libprotobuf)",
-          "nsPerOp": 2541,
-          "opsPerSec": 393512,
+          "nsPerOp": 2608,
+          "opsPerSec": 383469,
           "wireBytes": 39227
         },
         {
           "name": "JSON",
-          "nsPerOp": 40074,
-          "opsPerSec": 24954,
+          "nsPerOp": 39349,
+          "opsPerSec": 25413,
           "wireBytes": 39681
         }
       ]
@@ -186,28 +186,28 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 1680,
-          "opsPerSec": 595225,
+          "nsPerOp": 1643,
+          "opsPerSec": 608552,
           "wireBytes": 21935,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 3808,
-          "opsPerSec": 262603,
+          "nsPerOp": 3502,
+          "opsPerSec": 285533,
           "wireBytes": 21923
         },
         {
           "name": "Protobuf (libprotobuf)",
-          "nsPerOp": 5784,
-          "opsPerSec": 172885,
+          "nsPerOp": 5730,
+          "opsPerSec": 174534,
           "wireBytes": 21923
         },
         {
           "name": "JSON",
-          "nsPerOp": 27865,
-          "opsPerSec": 35887,
+          "nsPerOp": 27485,
+          "opsPerSec": 36383,
           "wireBytes": 23914
         }
       ]

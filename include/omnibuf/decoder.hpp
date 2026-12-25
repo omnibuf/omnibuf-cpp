@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "omnibuf/simd.hpp"
 #include "omnibuf/utf8.hpp"
 #include "omnibuf/varint.hpp"
 
@@ -638,10 +639,8 @@ struct SliceStep {
       if (body.size() - p != count) {
         return Error{"omnibuf: invalid bool array byte length"};
       }
-      for (size_t i = 0; i < count; ++i) {
-        if (body[p + i] > 1u) {
-          return Error{"omnibuf: invalid bool byte in array"};
-        }
+      if (!detail::all_valid_bool_bytes(body.data() + p, count)) {
+        return Error{"omnibuf: invalid bool byte in array"};
       }
       return Result<void>::success();
     case WireFixed32:
@@ -658,6 +657,55 @@ struct SliceStep {
         return Error{"omnibuf: invalid 64-bit array byte length"};
       }
       return Result<void>::success();
+    case WireString:
+      if (count >= 4 && body.size() - p >= 32 &&
+          detail::is_ascii_simd(body.data() + p, body.size() - p)) {
+        const uint8_t* const base = body.data();
+        const size_t n = body.size();
+        for (size_t i = 0; i < count; ++i) {
+          if (p >= n) return Error{"omnibuf: truncated string in WireArray"};
+          const uint8_t b0 = base[p];
+          if ((b0 & 1u) != 0u) {
+            const size_t slen = static_cast<size_t>(b0 >> 1);
+            ++p;
+            if (slen > n - p) return Error{"omnibuf: truncated string payload in WireArray"};
+            p += slen;
+          } else {
+            const auto [slen, sn] = decode_varint(body.subspan(p));
+            if (sn == 0 || slen > static_cast<uint64_t>(n - p - sn)) {
+              return Error{"omnibuf: invalid string length in WireArray"};
+            }
+            p += sn + static_cast<size_t>(slen);
+          }
+        }
+        if (p != n) return Error{"omnibuf: trailing bytes in WireArray"};
+        return Result<void>::success();
+      }
+      break;
+    case WireUint:
+    case WireSint:
+      if (count >= 8) {
+        const size_t n = body.size();
+        size_t i = 0;
+        while (i < count) {
+          if (count - i >= 8 && n - p >= 8 && (body[p] & 1u) != 0u) {
+            const size_t k =
+                detail::validate_1b_varints_prefix(body.data() + p, std::min(n - p, count - i));
+            if (k > 0) {
+              p += k;
+              i += k;
+              continue;
+            }
+          }
+          auto next_res = validate_container_entry(body, p, elem_wt, depth, state);
+          if (!next_res) return Error{next_res.error()};
+          p = next_res.value();
+          ++i;
+        }
+        if (p != n) return Error{"omnibuf: trailing bytes in WireArray"};
+        return Result<void>::success();
+      }
+      break;
     default:
       break;
   }
@@ -773,6 +821,16 @@ template <typename VecT>
   if (state && !state->charge_elements(hdr.count)) return false;
   size_t p = hdr.pos;
   dst.reserve(bounded_reserve_target(dst.capacity(), dst.size(), hdr.count));
+  if (hdr.count >= 4 && body.size() - p >= 32 &&
+      detail::is_ascii_simd(body.data() + p, body.size() - p)) {
+    for (size_t i = 0; i < hdr.count; ++i) {
+      const auto s_res = read_len_slice_fast(body, p, 0);
+      if (!s_res) return false;
+      dst.emplace_back(reinterpret_cast<const char*>(s_res.ptr), s_res.len);
+      p = s_res.next_pos;
+    }
+    return p == body.size();
+  }
   for (size_t i = 0; i < hdr.count; ++i) {
     const auto s_res = read_str_slice_fast(body, p);
     if (!s_res) return false;
@@ -807,11 +865,18 @@ template <typename VecT>
   const auto hdr = parse_array_header(body);
   if (!hdr.ok || hdr.elem_wt != WireBoolFalse) return false;
   if (state && !state->charge_elements(hdr.count)) return false;
-  dst.reserve(dst.size() + hdr.count);
-  for (size_t i = 0; i < hdr.count; ++i) {
-    const uint8_t v = body[hdr.pos + i];
-    if (v > 1u) return false;
-    dst.push_back(v == 1u);
+  if (hdr.count == 0) return true;
+  if (!detail::all_valid_bool_bytes(body.data() + hdr.pos, hdr.count)) return false;
+  using T = typename VecT::value_type;
+  if constexpr (std::is_same_v<T, uint8_t>) {
+    const size_t old_sz = dst.size();
+    dst.resize(old_sz + hdr.count);
+    std::memcpy(dst.data() + old_sz, body.data() + hdr.pos, hdr.count);
+  } else {
+    dst.reserve(dst.size() + hdr.count);
+    for (size_t i = 0; i < hdr.count; ++i) {
+      dst.push_back(body[hdr.pos + i] == 1u);
+    }
   }
   return true;
 }
@@ -825,6 +890,16 @@ template <typename VecT>
   if (state && !state->charge_elements(hdr.count)) return false;
   size_t p = hdr.pos;
   dst.reserve(bounded_reserve_target(dst.capacity(), dst.size(), hdr.count));
+  if (hdr.count >= 4 && body.size() - p >= 32 &&
+      detail::is_ascii_simd(body.data() + p, body.size() - p)) {
+    for (size_t i = 0; i < hdr.count; ++i) {
+      const auto s_res = read_len_slice_fast(body, p, 0);
+      if (!s_res) return false;
+      dst.emplace_back(reinterpret_cast<const char*>(s_res.ptr), s_res.len);
+      p = s_res.next_pos;
+    }
+    return p == body.size();
+  }
   for (size_t i = 0; i < hdr.count; ++i) {
     const auto s_res = read_str_slice_fast(body, p);
     if (!s_res) return false;
@@ -863,11 +938,23 @@ template <typename VecT>
   const uint8_t* const base = body.data();
   const size_t n = body.size();
   size_t p = hdr.pos;
-  if (hdr.count <= 256u) [[likely]] {
+  if (hdr.count <= 4096u) [[likely]] {
     const size_t old_sz = dst.size();
     dst.resize(old_sz + hdr.count);
     T* out = dst.data() + old_sz;
-    for (size_t i = 0; i < hdr.count; ++i) {
+    size_t i = 0;
+    while (i < hdr.count) {
+      if constexpr (std::is_same_v<T, uint32_t>) {
+        if (hdr.count - i >= 8u && n - p >= 8u && (base[p] & 1u) != 0u) {
+          const size_t k =
+              detail::decode_1b_varints_u32(base + p, out + i, std::min(n - p, hdr.count - i));
+          if (k > 0) {
+            p += k;
+            i += k;
+            continue;
+          }
+        }
+      }
       uint64_t v = 0;
       if (!read_varint_fast(base, n, p, v)) [[unlikely]] {
         dst.resize(old_sz);
@@ -878,6 +965,7 @@ template <typename VecT>
       } else {
         out[i] = static_cast<T>(v);
       }
+      ++i;
     }
     if (p != n) [[unlikely]] {
       dst.resize(old_sz);
@@ -909,11 +997,23 @@ template <typename VecT>
   const uint8_t* const base = body.data();
   const size_t n = body.size();
   size_t p = hdr.pos;
-  if (hdr.count <= 256u) [[likely]] {
+  if (hdr.count <= 4096u) [[likely]] {
     const size_t old_sz = dst.size();
     dst.resize(old_sz + hdr.count);
     T* out = dst.data() + old_sz;
-    for (size_t i = 0; i < hdr.count; ++i) {
+    size_t i = 0;
+    while (i < hdr.count) {
+      if constexpr (std::is_same_v<T, int32_t>) {
+        if (hdr.count - i >= 8u && n - p >= 8u && (base[p] & 1u) != 0u) {
+          const size_t k =
+              detail::decode_1b_varints_i32(base + p, out + i, std::min(n - p, hdr.count - i));
+          if (k > 0) {
+            p += k;
+            i += k;
+            continue;
+          }
+        }
+      }
       uint64_t v = 0;
       if (!read_varint_fast(base, n, p, v)) [[unlikely]] {
         dst.resize(old_sz);
@@ -924,6 +1024,7 @@ template <typename VecT>
       } else {
         out[i] = static_cast<T>(decode_zigzag(v));
       }
+      ++i;
     }
     if (p != n) [[unlikely]] {
       dst.resize(old_sz);

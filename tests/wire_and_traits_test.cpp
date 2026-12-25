@@ -646,6 +646,99 @@ void test_utf8_simd_matches_reference() {
   }
 }
 
+void test_simd_array_ops() {
+  // 1. Bool array validation & decode (uint8_t and bool vectors)
+  for (size_t n : {size_t{0}, size_t{1}, size_t{7}, size_t{8}, size_t{15}, size_t{16},
+                   size_t{31}, size_t{32}, size_t{64}, size_t{129}, size_t{257}}) {
+    std::vector<uint8_t> body;
+    body.push_back(omnibuf::WireBoolFalse);
+    omnibuf::append_varint(body, n);
+    const size_t hdr_len = body.size();
+    for (size_t i = 0; i < n; ++i) body.push_back(static_cast<uint8_t>((i * 5 + 1) % 2));
+
+    omnibuf::DecodeState st{};
+    EXPECT(omnibuf::validate_array_body(body, hdr_len, omnibuf::WireBoolFalse, n, 0, st).ok());
+    std::vector<uint8_t> out_u8;
+    EXPECT(omnibuf::append_bool_arr_body(out_u8, body));
+    EXPECT(out_u8.size() == n);
+    std::vector<bool> out_b;
+    EXPECT(omnibuf::append_bool_arr_body(out_b, body));
+    EXPECT(out_b.size() == n);
+
+    if (n > 0) {
+      for (size_t bad_idx : {size_t{0}, n / 2, n - 1}) {
+        auto bad = body;
+        bad[hdr_len + bad_idx] = 2u;
+        omnibuf::DecodeState st2{};
+        EXPECT(!omnibuf::validate_array_body(bad, hdr_len, omnibuf::WireBoolFalse, n, 0, st2).ok());
+        std::vector<uint8_t> bad_out;
+        EXPECT(!omnibuf::append_bool_arr_body(bad_out, bad));
+      }
+    }
+  }
+
+  // 2. String array ASCII bulk fast path + invalid UTF-8 rejection
+  {
+    std::vector<uint8_t> body;
+    body.push_back(omnibuf::WireString);
+    omnibuf::append_varint(body, 64);
+    const size_t hdr_len = body.size();
+    for (size_t i = 0; i < 64; ++i) {
+      std::string s = "edge-router-" + std::to_string(i);
+      omnibuf::append_varint(body, s.size());
+      body.insert(body.end(), s.begin(), s.end());
+    }
+    omnibuf::DecodeState st{};
+    EXPECT(omnibuf::validate_array_body(body, hdr_len, omnibuf::WireString, 64, 0, st).ok());
+    std::vector<std::string_view> views;
+    EXPECT(omnibuf::append_string_view_arr_body(views, body));
+    EXPECT(views.size() == 64 && views[0] == "edge-router-0" && views[63] == "edge-router-63");
+
+    body.back() = 0xFFu;
+    omnibuf::DecodeState st_bad{};
+    EXPECT(!omnibuf::validate_array_body(body, hdr_len, omnibuf::WireString, 64, 0, st_bad).ok());
+    views.clear();
+    EXPECT(!omnibuf::append_string_view_arr_body(views, body));
+  }
+
+  // 3. Uint32 & Sint32 1-byte Prefix-Varint SIMD decode + mixed multi-byte
+  for (size_t n : {size_t{0}, size_t{7}, size_t{8}, size_t{16}, size_t{32}, size_t{65}, size_t{200}}) {
+    std::vector<uint32_t> expected_u(n);
+    std::vector<int32_t> expected_s(n);
+    for (size_t i = 0; i < n; ++i) {
+      expected_u[i] = static_cast<uint32_t>(i % 128);
+      expected_s[i] = static_cast<int32_t>(i % 128) - 64;
+    }
+    if (n > 50) {
+      expected_u[25] = 100000u;
+      expected_s[33] = -100000;
+    }
+    std::vector<uint8_t> u_body;
+    u_body.push_back(omnibuf::WireUint);
+    omnibuf::append_varint(u_body, n);
+    const size_t u_hdr = u_body.size();
+    for (uint32_t v : expected_u) omnibuf::append_varint(u_body, v);
+
+    omnibuf::DecodeState st_u{};
+    EXPECT(omnibuf::validate_array_body(u_body, u_hdr, omnibuf::WireUint, n, 0, st_u).ok());
+    std::vector<uint32_t> got_u;
+    EXPECT(omnibuf::append_uint_arr_body(got_u, u_body));
+    EXPECT(got_u == expected_u);
+
+    std::vector<uint8_t> s_body;
+    s_body.push_back(omnibuf::WireSint);
+    omnibuf::append_varint(s_body, n);
+    const size_t s_hdr = s_body.size();
+    for (int32_t v : expected_s) omnibuf::append_varint(s_body, omnibuf::encode_zigzag(v));
+
+    omnibuf::DecodeState st_s{};
+    EXPECT(omnibuf::validate_array_body(s_body, s_hdr, omnibuf::WireSint, n, 0, st_s).ok());
+    std::vector<int32_t> got_s;
+    EXPECT(omnibuf::append_sint_arr_body(got_s, s_body));
+    EXPECT(got_s == expected_s);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -663,6 +756,7 @@ int main() {
   RUN_CASE(test_result_value_throws_on_error);
   RUN_CASE(test_fast_writer_dtor_and_rollback_no_alloc_when_shrunk);
   RUN_CASE(test_utf8_simd_matches_reference);
+  RUN_CASE(test_simd_array_ops);
 
   std::printf("\nWire & Traits Test Summary: %d passed, %d failed\n", omnibuf_test::g_passed,
               omnibuf_test::g_failed);
