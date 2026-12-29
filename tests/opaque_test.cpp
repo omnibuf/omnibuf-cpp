@@ -357,6 +357,103 @@ void test_read_int_at_out_of_bounds_guards() {
   EXPECT(omnibuf::read_sint_at(pkt, 999) == 0);
 }
 
+void test_opaque_arena_move_assign_and_loop_scoped_children() {
+  using omnibuf::bench::Location;
+  using omnibuf::bench::OpaquePeerUpdate;
+  using omnibuf::bench::PeerUpdate;
+  using omnibuf::test::EdgeShowcase;
+  using omnibuf::test::OpaqueEdgeShowcase;
+
+  // 1. Move-assign over an Opaque sharing the same arena must not return stale dirty submessage.
+  {
+    PeerUpdate base;
+    base.asn = 100;
+    const std::vector<uint8_t> raw = base.marshal_omnibuf();
+
+    OpaquePeerUpdate a(raw);
+    a.set_location(Location{.city = "alpha-city"});
+    EXPECT(a.get_location().get_city_view() == "alpha-city");
+
+    OpaquePeerUpdate b = a;
+    b.set_location(Location{.city = "beta-city"});
+    a = std::move(b);
+    EXPECT_MSG(a.get_location().get_city_view() == "beta-city",
+               "move-assign returned stale cached dirty submessage");
+  }
+
+  // Build an EdgeShowcase packet whose map<int32, InnerPayload> has two entries, each containing
+  // a multi-segment next_inner submessage (field #3) so both trigger OpaqueArena caching.
+  auto make_multi_seg_inner = [](uint32_t code, std::string_view detail) {
+    std::vector<uint8_t> sub1;
+    omnibuf::append_tag(sub1, 1, omnibuf::WireUint);
+    omnibuf::append_varint(sub1, code);
+
+    std::vector<uint8_t> sub2;
+    omnibuf::append_tag(sub2, 2, omnibuf::WireString);
+    omnibuf::append_varint(sub2, detail.size());
+    sub2.insert(sub2.end(), detail.begin(), detail.end());
+
+    std::vector<uint8_t> bytes;
+    omnibuf::append_tag(bytes, 3, omnibuf::WireSubMsg);
+    omnibuf::append_varint(bytes, sub1.size());
+    bytes.insert(bytes.end(), sub1.begin(), sub1.end());
+    omnibuf::append_tag(bytes, 3, omnibuf::WireSubMsg);
+    omnibuf::append_varint(bytes, sub2.size());
+    bytes.insert(bytes.end(), sub2.begin(), sub2.end());
+    return bytes;
+  };
+
+  const std::vector<uint8_t> child1 = make_multi_seg_inner(11, "first-grandchild");
+  const std::vector<uint8_t> child2 = make_multi_seg_inner(22, "second-grandchild");
+
+  std::vector<uint8_t> map_body;
+  map_body.push_back(omnibuf::WireSint);
+  map_body.push_back(omnibuf::WireSubMsg);
+  omnibuf::append_varint(map_body, 2);
+  omnibuf::append_varint(map_body, omnibuf::encode_zigzag(1));
+  omnibuf::append_varint(map_body, child1.size());
+  map_body.insert(map_body.end(), child1.begin(), child1.end());
+  omnibuf::append_varint(map_body, omnibuf::encode_zigzag(2));
+  omnibuf::append_varint(map_body, child2.size());
+  map_body.insert(map_body.end(), child2.begin(), child2.end());
+
+  std::vector<uint8_t> root_pkt;
+  omnibuf::append_tag(root_pkt, 7, omnibuf::WireMap);
+  omnibuf::append_varint(root_pkt, map_body.size());
+  root_pkt.insert(root_pkt.end(), map_body.begin(), map_body.end());
+
+  // 2. Loop-scoped child Opaque views at the same stack address sharing root's arena must not
+  //    collide on multi-segment submessage cache entries.
+  {
+    OpaqueEdgeShowcase root(root_pkt);
+    const std::array<int32_t, 2> keys = {1, 2};
+    const std::array<uint32_t, 2> expected_codes = {11, 22};
+    const std::array<std::string_view, 2> expected_details = {"first-grandchild",
+                                                              "second-grandchild"};
+    for (size_t i = 0; i < keys.size(); ++i) {
+      auto [child, ok] = root.lookup_by_id(keys[i]);
+      EXPECT(ok);
+      auto grand = child.get_next_inner();
+      EXPECT_MSG(grand.get_code() == expected_codes[i],
+                 "loop-scoped child Opaque returned stale cached grandchild code");
+      EXPECT_MSG(grand.get_detail_view() == expected_details[i],
+                 "loop-scoped child Opaque returned stale cached grandchild detail");
+    }
+  }
+
+  // 3. Move-assign between clean multi-segment child views sharing the same arena.
+  {
+    OpaqueEdgeShowcase root(root_pkt);
+    auto [a, ok1] = root.lookup_by_id(1);
+    auto [b, ok2] = root.lookup_by_id(2);
+    EXPECT(ok1 && ok2);
+    EXPECT(a.get_next_inner().get_detail_view() == "first-grandchild");
+    a = std::move(b);
+    EXPECT_MSG(a.get_next_inner().get_detail_view() == "second-grandchild",
+               "move-assign between clean views sharing arena returned stale multi-segment cache");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -368,6 +465,7 @@ int main() {
   RUN_CASE(test_opaque_container_element_limits_and_map_depth);
   RUN_CASE(test_read_submsg_validates_segment_boundaries);
   RUN_CASE(test_read_int_at_out_of_bounds_guards);
+  RUN_CASE(test_opaque_arena_move_assign_and_loop_scoped_children);
 
   std::printf("\nOpaque Test Summary: %d passed, %d failed\n", omnibuf_test::g_passed,
               omnibuf_test::g_failed);

@@ -2718,8 +2718,18 @@ void emit_opaque_class(std::ostringstream& cls_out,
            is_explicit_optional_scalar(f, rec.is_proto2);
   };
 
+  auto is_singular_submsg_field = [&](size_t idx) {
+    const auto& f = msg.fields[idx];
+    return f.type == FieldType::Message && f.label != FieldLabel::Repeated &&
+           !catalog.map_entries.contains(trim_leading_dot(f.type_name));
+  };
+
   auto dirty_var_name = [&](const FieldDescriptorProto& f) {
     return safe_join_ident(safe_join_ident("f_", sanitize_basic_ident(f.name)), "_");
+  };
+
+  auto dirty_cache_var_name = [&](const FieldDescriptorProto& f) {
+    return safe_join_ident(safe_join_ident("c_", sanitize_basic_ident(f.name)), "_");
   };
 
   cls_out << "class " << cls << " {\n";
@@ -2794,9 +2804,9 @@ void emit_opaque_class(std::ostringstream& cls_out,
       for (size_t sib_fi : ro.field_indices) {
         if (sib_fi == idx) continue;
         os << ind << "mark_dirty_ord_(" << sib_fi << "u);\n";
-        if (msg.fields[sib_fi].type == FieldType::Message) {
-          os << ind << "if (arena_) arena_->invalidate(this, " << msg.fields[sib_fi].number
-             << "u);\n";
+        if (is_singular_submsg_field(sib_fi)) {
+          os << ind << "if (dirty_heap_) dirty_heap_->" << dirty_cache_var_name(msg.fields[sib_fi])
+             << ".reset();\n";
         }
       }
       os << ind << "dirty_scalars_.oneof_" << ro.oneof_index << "_active_ = " << fnum << "u;\n";
@@ -2947,15 +2957,16 @@ void emit_opaque_class(std::ostringstream& cls_out,
         out_of_line_out << "    if (dirty_scalars_.oneof_" << ro.oneof_index
                         << "_active_ != " << fnum << "u) return " << sub_opaque << "{};\n";
       }
+      const std::string cache_var = dirty_cache_var_name(f);
+      const std::string cache_ref = "dirty_heap_->" + cache_var;
+
       out_of_line_out << "    if (" << heap_ref << ".has_value()) {\n";
-      out_of_line_out << "      if (arena_) {\n";
-      out_of_line_out << "        if (const auto* cached = arena_->find(this, " << fnum
-                      << "u)) {\n";
-      out_of_line_out << "          return " << sub_opaque << "(**cached, *cached, arena_);\n";
-      out_of_line_out << "        }\n";
+      out_of_line_out << "      if (!" << cache_ref << ") {\n";
+      out_of_line_out << "        " << cache_ref
+                      << " = std::make_shared<const std::vector<uint8_t>>(" << heap_ref
+                      << "->marshal_omnibuf());\n";
       out_of_line_out << "      }\n";
-      out_of_line_out << "      const auto& sp = ensure_arena().store(this, " << fnum << "u, "
-                      << heap_ref << "->marshal_omnibuf());\n";
+      out_of_line_out << "      const auto& sp = " << cache_ref << ";\n";
       out_of_line_out << "      return " << sub_opaque << "(*sp, sp, arena_);\n";
       out_of_line_out << "    }\n";
       out_of_line_out << "    return " << sub_opaque << "{};\n";
@@ -2967,8 +2978,8 @@ void emit_opaque_class(std::ostringstream& cls_out,
         out_of_line_out << "  if (!r.valid || r.count == 0) return " << sub_opaque << "{};\n";
         out_of_line_out << "  if (r.count == 1) return " << sub_opaque
                         << "(r.single, backing_, arena_);\n";
-        out_of_line_out << "  const auto& sp = ensure_arena().store(this, " << fnum
-                        << "u, std::move(r.merged));\n";
+        out_of_line_out << "  const auto& sp = ensure_arena().store(pkt.data(), pkt.size(), "
+                        << fnum << "u, std::move(r.merged));\n";
         out_of_line_out << "  return " << sub_opaque << "(*sp, sp, arena_);\n";
       } else {
         out_of_line_out << "  const auto first = ::omnibuf::next_container_field(pkt, 0, " << fnum
@@ -2981,14 +2992,15 @@ void emit_opaque_class(std::ostringstream& cls_out,
         out_of_line_out << "  if (!second.matched) return " << sub_opaque
                         << "(first.body, backing_, arena_);\n";
         out_of_line_out << "  if (arena_) {\n";
-        out_of_line_out << "    if (const auto* cached = arena_->find(this, " << fnum << "u)) {\n";
+        out_of_line_out << "    if (const auto* cached = arena_->find(pkt.data(), pkt.size(), "
+                        << fnum << "u)) {\n";
         out_of_line_out << "      return " << sub_opaque << "(**cached, *cached, arena_);\n";
         out_of_line_out << "    }\n";
         out_of_line_out << "  }\n";
         out_of_line_out << "  auto [merged, ok] = ::omnibuf::read_submsg(pkt, " << fnum << "u);\n";
         out_of_line_out << "  if (!ok) return " << sub_opaque << "{};\n";
-        out_of_line_out << "  const auto& sp = ensure_arena().store(this, " << fnum
-                        << "u, std::move(merged));\n";
+        out_of_line_out << "  const auto& sp = ensure_arena().store(pkt.data(), pkt.size(), "
+                        << fnum << "u, std::move(merged));\n";
         out_of_line_out << "  return " << sub_opaque << "(*sp, sp, arena_);\n";
       }
       out_of_line_out << "}\n\n";
@@ -3003,17 +3015,21 @@ void emit_opaque_class(std::ostringstream& cls_out,
                         << ">{std::nullopt};\n";
       }
       out_of_line_out << "    if (" << heap_ref << ".has_value()) {\n";
-      out_of_line_out << "      auto mb = " << heap_ref << "->try_marshal_omnibuf();\n";
-      out_of_line_out << "      if (!mb) return ::omnibuf::Error{mb.error()};\n";
-      out_of_line_out << "      const auto& sp = ensure_arena().store(this, " << fnum
-                      << "u, std::move(mb.value()));\n";
+      out_of_line_out << "      if (!" << cache_ref << ") {\n";
+      out_of_line_out << "        auto mb = " << heap_ref << "->try_marshal_omnibuf();\n";
+      out_of_line_out << "        if (!mb) return ::omnibuf::Error{mb.error()};\n";
+      out_of_line_out << "        " << cache_ref
+                      << " = std::make_shared<const std::vector<uint8_t>>(std::move(mb.value()));\n";
+      out_of_line_out << "      }\n";
+      out_of_line_out << "      const auto& sp = " << cache_ref << ";\n";
       out_of_line_out << "      return std::optional<" << sub_opaque << ">{" << sub_opaque
                       << "(*sp, sp, arena_)};\n";
       out_of_line_out << "    }\n";
       out_of_line_out << "    return std::optional<" << sub_opaque << ">{std::nullopt};\n";
       out_of_line_out << "  }\n";
+      out_of_line_out << "  const auto pkt = raw();\n";
       if (is_oneof) {
-        out_of_line_out << "  auto r = ::omnibuf::read_oneof_submsg(raw(), " << fnum << "u, "
+        out_of_line_out << "  auto r = ::omnibuf::read_oneof_submsg(pkt, " << fnum << "u, "
                         << oneof_group_ref << ", true);\n";
         out_of_line_out
             << "  if (!r.valid) return ::omnibuf::Error{\"omnibuf: corrupt packet\"};\n";
@@ -3021,17 +3037,17 @@ void emit_opaque_class(std::ostringstream& cls_out,
                         << ">{std::nullopt};\n";
         out_of_line_out << "  if (r.count == 1) return std::optional<" << sub_opaque << ">{"
                         << sub_opaque << "(r.single, backing_, arena_)};\n";
-        out_of_line_out << "  const auto& sp = ensure_arena().store(this, " << fnum
-                        << "u, std::move(r.merged));\n";
+        out_of_line_out << "  const auto& sp = ensure_arena().store(pkt.data(), pkt.size(), "
+                        << fnum << "u, std::move(r.merged));\n";
         out_of_line_out << "  return std::optional<" << sub_opaque << ">{" << sub_opaque
                         << "(*sp, sp, arena_)};\n";
       } else {
-        out_of_line_out << "  auto sr = ::omnibuf::try_read_submsg(raw(), " << fnum << "u);\n";
+        out_of_line_out << "  auto sr = ::omnibuf::try_read_submsg(pkt, " << fnum << "u);\n";
         out_of_line_out << "  if (!sr) return ::omnibuf::Error{sr.error()};\n";
         out_of_line_out << "  if (!sr.value().has_value()) return std::optional<" << sub_opaque
                         << ">{std::nullopt};\n";
-        out_of_line_out << "  const auto& sp = ensure_arena().store(this, " << fnum
-                        << "u, std::move(*sr.value()));\n";
+        out_of_line_out << "  const auto& sp = ensure_arena().store(pkt.data(), pkt.size(), "
+                        << fnum << "u, std::move(*sr.value()));\n";
         out_of_line_out << "  return std::optional<" << sub_opaque << ">{" << sub_opaque
                         << "(*sp, sp, arena_)};\n";
       }
@@ -3047,8 +3063,9 @@ void emit_opaque_class(std::ostringstream& cls_out,
         cls_out << "    if (!v.has_value()) dirty_scalars_.oneof_" << ro.oneof_index
                 << "_active_ = 0u;\n";
       }
-      cls_out << "    if (arena_) arena_->invalidate(this, " << fnum << "u);\n";
-      cls_out << "    " << heap_mut << " = std::move(v);\n";
+      cls_out << "    auto& dh = ensure_dirty_heap();\n";
+      cls_out << "    dh." << cache_var << ".reset();\n";
+      cls_out << "    dh." << dirty_var << " = std::move(v);\n";
       cls_out << "    mark_dirty_ord_(" << idx << "u);\n";
       cls_out << "  }\n\n";
       continue;
@@ -3893,9 +3910,13 @@ void emit_opaque_class(std::ostringstream& cls_out,
       } else if (plan.field_uses_box[idx]) {
         cls_out << "    ::omnibuf::Box<" << resolve_cpp_message(f.type_name, catalog) << "> "
                 << dirty_var << "{};\n";
+        cls_out << "    std::shared_ptr<const std::vector<uint8_t>> " << dirty_cache_var_name(f)
+                << "{};\n";
       } else {
         cls_out << "    std::optional<" << resolve_cpp_message(f.type_name, catalog) << "> "
                 << dirty_var << "{};\n";
+        cls_out << "    std::shared_ptr<const std::vector<uint8_t>> " << dirty_cache_var_name(f)
+                << "{};\n";
       }
     } else if (is_repeated) {
       cls_out << "    std::vector<" << scalar_cpp_type(f, catalog) << "> " << dirty_var << "{};\n";

@@ -42,10 +42,11 @@ struct OpaqueFieldDirSpec {
 };
 
 // Arena owned lazily by an Opaque root to retain merged multi-segment submessages
-// and materialized dirty submessage buffers across chained view expressions.
+// and ephemeral dirty repeated/map submessage buffers across chained view expressions.
 struct OpaqueArena {
   struct Slot {
-    const void* owner = nullptr;
+    const uint8_t* raw_data = nullptr;
+    size_t raw_size = 0;
     uint32_t key = 0;
     std::shared_ptr<const std::vector<uint8_t>> buf{};
   };
@@ -53,37 +54,32 @@ struct OpaqueArena {
   std::vector<std::shared_ptr<const std::vector<uint8_t>>> retired{};
 
   [[nodiscard]] const std::shared_ptr<const std::vector<uint8_t>>* find(
-      const void* owner,
+      const uint8_t* raw_data,
+      size_t raw_size,
       uint32_t key) const noexcept {
     for (const auto& s : slots) {
-      if (s.owner == owner && s.key == key && s.buf != nullptr) return &s.buf;
+      if (s.raw_data == raw_data && s.raw_size == raw_size && s.key == key && s.buf != nullptr) {
+        return &s.buf;
+      }
     }
     return nullptr;
   }
 
-  const std::shared_ptr<const std::vector<uint8_t>>& store(const void* owner,
+  const std::shared_ptr<const std::vector<uint8_t>>& store(const uint8_t* raw_data,
+                                                           size_t raw_size,
                                                            uint32_t key,
                                                            std::vector<uint8_t>&& data) {
-    auto sp = std::make_shared<const std::vector<uint8_t>>(std::move(data));
     for (auto& s : slots) {
-      if (s.owner == owner && s.key == key) {
+      if (s.raw_data == raw_data && s.raw_size == raw_size && s.key == key) {
+        if (s.buf != nullptr && *s.buf == data) return s.buf;
         if (s.buf != nullptr) retired.push_back(std::move(s.buf));
-        s.buf = std::move(sp);
+        s.buf = std::make_shared<const std::vector<uint8_t>>(std::move(data));
         return s.buf;
       }
     }
-    slots.push_back(Slot{owner, key, std::move(sp)});
+    auto sp = std::make_shared<const std::vector<uint8_t>>(std::move(data));
+    slots.push_back(Slot{raw_data, raw_size, key, std::move(sp)});
     return slots.back().buf;
-  }
-
-  void invalidate(const void* owner, uint32_t key) {
-    for (auto& s : slots) {
-      if (s.owner == owner && s.key == key) {
-        if (s.buf != nullptr) retired.push_back(std::move(s.buf));
-        s.buf.reset();
-        return;
-      }
-    }
   }
 
   const std::shared_ptr<const std::vector<uint8_t>>& retain_ephemeral(

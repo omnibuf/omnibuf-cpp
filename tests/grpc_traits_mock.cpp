@@ -16,6 +16,7 @@ namespace grpc {
 
 enum class StatusCode {
   OK = 0,
+  RESOURCE_EXHAUSTED = 8,
   INTERNAL = 13,
   DATA_LOSS = 15,
 };
@@ -41,17 +42,23 @@ inline const Status Status::OK{};
 
 class Slice {
  public:
-  Slice(const void* buf, size_t len) : data_(len) {
+  Slice(const void* buf, size_t len) : data_(len), reported_size_(len) {
     if (len > 0) {
       std::memcpy(data_.data(), buf, len);
     }
   }
+  static Slice make_oversized_mock(size_t fake_len) {
+    Slice s(nullptr, 0);
+    s.reported_size_ = fake_len;
+    return s;
+  }
 
   [[nodiscard]] const uint8_t* begin() const noexcept { return data_.data(); }
-  [[nodiscard]] size_t size() const noexcept { return data_.size(); }
+  [[nodiscard]] size_t size() const noexcept { return reported_size_; }
 
  private:
   std::vector<uint8_t> data_;
+  size_t reported_size_ = 0;
 };
 
 class ByteBuffer {
@@ -156,6 +163,17 @@ void test_serialization_traits_helper_errors() {
   grpc::Status bad_status = grpc::SerializationTraits<MockGrpcPing>::Deserialize(&bad_bb, &msg);
   EXPECT(!bad_status.ok());
   EXPECT(bad_status.error_code() == grpc::StatusCode::DATA_LOSS);
+
+  // Oversized slices must fail with RESOURCE_EXHAUSTED before reserving flat buffer.
+  const size_t max_bytes = omnibuf::DecodeOptions{}.max_message_bytes;
+  grpc::Slice huge_slices[2] = {
+      grpc::Slice::make_oversized_mock(max_bytes),
+      grpc::Slice::make_oversized_mock(1),
+  };
+  grpc::ByteBuffer huge_bb(huge_slices, 2);
+  grpc::Status huge_status = grpc::SerializationTraits<MockGrpcPing>::Deserialize(&huge_bb, &msg);
+  EXPECT(!huge_status.ok());
+  EXPECT(huge_status.error_code() == grpc::StatusCode::RESOURCE_EXHAUSTED);
 }
 
 }  // namespace

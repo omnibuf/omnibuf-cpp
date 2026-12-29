@@ -69,8 +69,13 @@ struct SerializationTraitsHelper {
     if (!dump_status.ok()) {
       return dump_status;
     }
+    const size_t max_bytes = omnibuf::DecodeOptions{}.max_message_bytes;
     size_t total = 0;
     for (const auto& s : slices) {
+      if (s.size() > max_bytes - total) {
+        return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
+                            "omnibuf: message exceeds max_message_bytes");
+      }
       total += s.size();
     }
     std::vector<uint8_t> flat;
