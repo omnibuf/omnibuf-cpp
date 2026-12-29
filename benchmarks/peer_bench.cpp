@@ -1535,7 +1535,7 @@ int main(int argc, char** argv) {
   };
 
   size_t grown_omni_wire_bytes = 0;
-  size_t grown_pb_wire_bytes = 0;
+  [[maybe_unused]] size_t grown_pb_wire_bytes = 0;
   size_t grown_json_wire_bytes = 0;
   {
     std::vector<uint8_t> g_omni;
