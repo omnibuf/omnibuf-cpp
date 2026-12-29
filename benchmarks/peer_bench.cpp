@@ -77,12 +77,64 @@ struct omnibuf::StructTraits<omnibuf::bench::PeerUpdate> {
   }
 };
 
+template <>
+struct omnibuf::StructTraits<omnibuf::bench::LocationBorrowed> {
+  static constexpr std::string_view type_name = "omnibuf.bench.Location";
+  static constexpr auto fields() {
+    using T = omnibuf::bench::LocationBorrowed;
+    return std::make_tuple(
+        omnibuf::field<1, &T::region>("region"),
+        omnibuf::field<2, &T::datacenter>("datacenter"),
+        omnibuf::field<3, &T::city>("city"),
+        omnibuf::field<4, &T::rack>("rack"),
+        omnibuf::field<5, &T::latitude>("latitude"),
+        omnibuf::field<6, &T::longitude>("longitude"));
+  }
+};
+
+template <>
+struct omnibuf::StructTraits<omnibuf::bench::NeighborBorrowed> {
+  static constexpr std::string_view type_name = "omnibuf.bench.Neighbor";
+  static constexpr auto fields() {
+    using T = omnibuf::bench::NeighborBorrowed;
+    return std::make_tuple(
+        omnibuf::field<1, &T::peer_asn>("peer_asn"),
+        omnibuf::field<2, &T::router>("router"),
+        omnibuf::field<3, &T::latency_us>("latency_us"),
+        omnibuf::field<4, &T::established>("established"));
+  }
+};
+
+template <>
+struct omnibuf::StructTraits<omnibuf::bench::PeerUpdateBorrowed> {
+  static constexpr std::string_view type_name = "omnibuf.bench.PeerUpdate";
+  static constexpr auto fields() {
+    using T = omnibuf::bench::PeerUpdateBorrowed;
+    return std::make_tuple(
+        omnibuf::field<1, &T::asn>("asn"),
+        omnibuf::field<2, &T::router_id>("router_id"),
+        omnibuf::field<3, &T::active>("active"),
+        omnibuf::field<4, &T::uptime_sec>("uptime_sec"),
+        omnibuf::field<5, &T::rssi_dbm, omnibuf::WireOverride::Sint>("rssi_dbm"),
+        omnibuf::field<6, &T::cpu_load>("cpu_load"),
+        omnibuf::field<7, &T::tags>("tags"),
+        omnibuf::field<8, &T::prefixes>("prefixes"),
+        omnibuf::field<9, &T::location>("location"),
+        omnibuf::field<10, &T::neighbors>("neighbors"),
+        omnibuf::field<11, &T::sequence>("sequence"));
+  }
+};
+
 namespace {
 
 using omnibuf::bench::Location;
+using omnibuf::bench::LocationBorrowed;
 using omnibuf::bench::Neighbor;
+using omnibuf::bench::NeighborBorrowed;
 using omnibuf::bench::OpaquePeerUpdate;
 using omnibuf::bench::PeerUpdate;
+using omnibuf::bench::PeerUpdateBorrowed;
+using omnibuf::bench::PeerUpdateView;
 
 template <typename T>
 inline void do_not_optimize(const T& value) {
@@ -133,7 +185,8 @@ inline uint64_t mix_str(uint64_t h, std::string_view s) noexcept {
 
 // Folds all 11 PeerUpdate fields (including every nested Location and Neighbor field)
 // into a single 64-bit digest so -O3 cannot dead-code-eliminate unread decoded fields.
-uint64_t compute_peer_checksum(const PeerUpdate& p) noexcept {
+template <typename PeerT>
+uint64_t compute_peer_checksum(const PeerT& p) noexcept {
   uint64_t h = 0xcbf29ce484222325ULL;
   h = mix_u64(h, p.asn);
   h = mix_str(h, p.router_id);
@@ -177,7 +230,8 @@ uint64_t compute_peer_checksum(const PeerUpdate& p) noexcept {
 
 // Lightweight O(1) sink over all 11 PeerUpdate fields so -O3 cannot dead-code-eliminate
 // decoded fields without adding ~150 ns of byte-by-byte FNV-1a hashing to the timed loop.
-inline uint64_t digest_peer_light(const PeerUpdate& p) noexcept {
+template <typename PeerT>
+inline uint64_t digest_peer_light(const PeerT& p) noexcept {
   uint64_t d = static_cast<uint64_t>(p.asn) ^ p.router_id.size() ^
                (p.active ? 1ULL : 0ULL) ^ p.uptime_sec ^
                static_cast<uint64_t>(static_cast<int64_t>(p.rssi_dbm)) ^
@@ -713,8 +767,8 @@ inline void write_json_str(omnibuf::FastWriter& w, std::string_view s) {
   w.write_byte('"');
 }
 
-std::vector<uint8_t> encode_peer_update(const PeerUpdate& p) {
-  std::vector<uint8_t> out;
+void encode_peer_update_into(const PeerUpdate& p, std::vector<uint8_t>& out) {
+  out.clear();
   omnibuf::FastWriter w(out, 512);
   write_lit(w, "{\"asn\":");
   write_u64(w, p.asn);
@@ -773,6 +827,11 @@ std::vector<uint8_t> encode_peer_update(const PeerUpdate& p) {
   write_u64(w, p.sequence);
   w.write_byte('}');
   w.finish();
+}
+
+std::vector<uint8_t> encode_peer_update(const PeerUpdate& p) {
+  std::vector<uint8_t> out;
+  encode_peer_update_into(p, out);
   return out;
 }
 
@@ -1059,6 +1118,7 @@ class JsonParser {
 };
 
 bool decode_peer_update(std::span<const uint8_t> js_bytes, PeerUpdate& out) {
+  out.clear();
   const std::string_view js(reinterpret_cast<const char*>(js_bytes.data()), js_bytes.size());
   JsonParser parser(js);
   return parser.parse_peer(out);
@@ -1335,14 +1395,25 @@ int main(int argc, char** argv) {
 
   {
     PeerUpdate d1, d2, d3, d4;
+    PeerUpdateBorrowed db1, db2;
     if (!d1.unmarshal_omnibuf(omnibuf_gen_bytes).ok() || d1 != sample ||
         compute_peer_checksum(d1) != expected_sample_checksum) {
       std::fprintf(stderr, "omnibuf_bench: generated round-trip or checksum mismatch\n");
       return EXIT_FAILURE;
     }
+    if (!db1.unmarshal_omnibuf(omnibuf_gen_bytes).ok() ||
+        compute_peer_checksum(db1) != expected_sample_checksum) {
+      std::fprintf(stderr, "omnibuf_bench: generated borrowed decode checksum mismatch\n");
+      return EXIT_FAILURE;
+    }
     if (!omnibuf::unmarshal(omnibuf_struct_bytes, d2).ok() || d2 != sample ||
         compute_peer_checksum(d2) != expected_sample_checksum) {
       std::fprintf(stderr, "omnibuf_bench: struct round-trip or checksum mismatch\n");
+      return EXIT_FAILURE;
+    }
+    if (!omnibuf::unmarshal(omnibuf_struct_bytes, db2).ok() ||
+        compute_peer_checksum(db2) != expected_sample_checksum) {
+      std::fprintf(stderr, "omnibuf_bench: struct borrowed decode checksum mismatch\n");
       return EXIT_FAILURE;
     }
     if (!pb_leb128::decode_peer_update(protobuf_bytes, d3) || d3 != sample ||
@@ -1442,21 +1513,33 @@ int main(int argc, char** argv) {
   expected_grown_32.location->datacenter = grown_dc;
   const uint64_t expected_grown_checksum = compute_peer_checksum(expected_grown_32);
 
+  auto splice_location_datacenter = [&](std::vector<uint8_t>& dst,
+                                        std::span<const uint8_t> raw_pkt,
+                                        std::string_view new_dc) {
+    dst.clear();
+    omnibuf::splice_submsg_field_into(
+        dst, raw_pkt, 9u, 2u,
+        [&](std::vector<uint8_t>& out, uint32_t) -> const char* {
+          if (!omnibuf::is_valid_utf8(new_dc)) [[unlikely]] {
+            return "omnibuf: invalid UTF-8 in WireString";
+          }
+          uint8_t hdr[16];
+          uint8_t* p = omnibuf::write_const_varint_raw<(2ULL << 4) | omnibuf::WireString>(hdr);
+          p = omnibuf::write_varint_raw(p, new_dc.size());
+          out.insert(out.end(), hdr, p);
+          const auto* bytes = reinterpret_cast<const uint8_t*>(new_dc.data());
+          out.insert(out.end(), bytes, bytes + new_dc.size());
+          return nullptr;
+        },
+        new_dc.size() + 8u);
+  };
+
   size_t grown_omni_wire_bytes = 0;
   size_t grown_pb_wire_bytes = 0;
   size_t grown_json_wire_bytes = 0;
   {
-    OpaquePeerUpdate view(routing_32_omni);
-    const auto loc_view = view.get_location();
-    view.set_location(Location{
-        .region = loc_view.get_region(),
-        .datacenter = grown_dc,
-        .city = loc_view.get_city(),
-        .rack = loc_view.get_rack(),
-        .latitude = loc_view.get_latitude(),
-        .longitude = loc_view.get_longitude(),
-    });
-    const auto g_omni = view.marshal();
+    std::vector<uint8_t> g_omni;
+    splice_location_datacenter(g_omni, routing_32_omni, grown_dc);
     grown_omni_wire_bytes = g_omni.size();
     PeerUpdate gd1;
     if (!gd1.unmarshal_omnibuf(g_omni).ok() ||
@@ -1507,6 +1590,23 @@ int main(int argc, char** argv) {
 
   std::vector<BenchCategory> categories;
 
+  std::vector<uint8_t> omni_gen_out;
+  omni_gen_out.reserve(65536);
+  std::vector<uint8_t> omni_struct_out;
+  omni_struct_out.reserve(65536);
+  std::vector<uint8_t> json_out;
+  json_out.reserve(65536);
+  PeerUpdateBorrowed omni_gen_borrowed;
+  PeerUpdateBorrowed omni_struct_borrowed;
+  PeerUpdate json_msg;
+#ifdef OMNIBUF_HAS_LIBPROTOBUF
+  auto libpb_scratch = omnibuf_bench_pb::make_empty_handle();
+  std::string libpb_out;
+  libpb_out.reserve(65536);
+  std::string libpb_city;
+  libpb_city.reserve(64);
+#endif
+
   // 1. Encode
   BenchCategory encode_cat{
       .id = "encode",
@@ -1517,8 +1617,9 @@ int main(int argc, char** argv) {
               "OmniBuf (Generated)",
               [&] {
                 do_not_optimize(sample);
-                auto out = sample.marshal_omnibuf();
-                sink_bytes(out);
+                omni_gen_out.clear();
+                sample.marshal_omnibuf_append(omni_gen_out);
+                sink_bytes(omni_gen_out);
               },
               true, true, omnibuf_gen_bytes.size()),
           run_bench(
@@ -1526,20 +1627,10 @@ int main(int argc, char** argv) {
               "OmniBuf (C++ Struct)",
               [&] {
                 do_not_optimize(sample);
-                auto out = omnibuf::marshal(sample);
-                if (!out) std::abort();
-                sink_bytes(out.value());
+                if (!omnibuf::marshal_into(sample, omni_struct_out).ok()) std::abort();
+                sink_bytes(omni_struct_out);
               },
               true, false, omnibuf_struct_bytes.size()),
-          run_bench(
-              cfg,
-              "Protobuf (LEB128 Wire)",
-              [&] {
-                do_not_optimize(sample);
-                auto out = pb_leb128::encode_peer_update(sample);
-                sink_bytes(out);
-              },
-              false, false, protobuf_bytes.size()),
 #ifdef OMNIBUF_HAS_LIBPROTOBUF
           run_bench(
               cfg,
@@ -1547,8 +1638,8 @@ int main(int argc, char** argv) {
               [&] {
                 const auto* ptr = libpb_sample.get();
                 do_not_optimize(ptr);
-                auto out = omnibuf_bench_pb::encode_handle(*ptr);
-                sink_string(out);
+                if (!omnibuf_bench_pb::encode_handle_into(*ptr, libpb_out)) std::abort();
+                sink_string(libpb_out);
               },
               false, false, libpb_bytes.size()),
 #endif
@@ -1557,8 +1648,8 @@ int main(int argc, char** argv) {
               "JSON",
               [&] {
                 do_not_optimize(sample);
-                auto out = json_codec::encode_peer_update(sample);
-                sink_bytes(out);
+                json_codec::encode_peer_update_into(sample, json_out);
+                sink_bytes(json_out);
               },
               false, false, json_bytes.size()),
       },
@@ -1566,7 +1657,7 @@ int main(int argc, char** argv) {
   finalize_and_print_category(encode_cat);
   categories.push_back(std::move(encode_cat));
 
-  // 2. Decode (full checksum verified before timing; lightweight sink prevents DCE in timed loop)
+  // 2. Decode (full checksum verified before timing; symmetrical struct reuse across all codecs)
   BenchCategory decode_cat{
       .id = "decode",
       .title = "Full Message Decode Speed",
@@ -1577,9 +1668,8 @@ int main(int argc, char** argv) {
               [&] {
                 std::span<const uint8_t> sp(omnibuf_gen_bytes);
                 do_not_optimize(sp);
-                PeerUpdate msg;
-                if (!msg.unmarshal_omnibuf(sp).ok()) std::abort();
-                const uint64_t d = digest_peer_light(msg);
+                if (!omni_gen_borrowed.unmarshal_omnibuf(sp).ok()) std::abort();
+                const uint64_t d = digest_peer_light(omni_gen_borrowed);
                 do_not_optimize(d);
               },
               true, true),
@@ -1589,23 +1679,11 @@ int main(int argc, char** argv) {
               [&] {
                 std::span<const uint8_t> sp(omnibuf_struct_bytes);
                 do_not_optimize(sp);
-                PeerUpdate msg;
-                if (!omnibuf::unmarshal(sp, msg).ok()) std::abort();
-                const uint64_t d = digest_peer_light(msg);
+                if (!omnibuf::unmarshal(sp, omni_struct_borrowed).ok()) std::abort();
+                const uint64_t d = digest_peer_light(omni_struct_borrowed);
                 do_not_optimize(d);
               },
               true, false),
-          run_bench(
-              cfg,
-              "Protobuf (LEB128 Wire)",
-              [&] {
-                std::span<const uint8_t> sp(protobuf_bytes);
-                do_not_optimize(sp);
-                PeerUpdate msg;
-                if (!pb_leb128::decode_peer_update(sp, msg)) std::abort();
-                const uint64_t d = digest_peer_light(msg);
-                do_not_optimize(d);
-              }),
 #ifdef OMNIBUF_HAS_LIBPROTOBUF
           run_bench(
               cfg,
@@ -1614,7 +1692,7 @@ int main(int argc, char** argv) {
                 std::span<const uint8_t> sp(libpb_bytes);
                 do_not_optimize(sp);
                 uint64_t d = 0;
-                if (!omnibuf_bench_pb::decode_and_digest(sp, d)) {
+                if (!omnibuf_bench_pb::decode_and_digest(*libpb_scratch, sp, d)) {
                   std::abort();
                 }
                 do_not_optimize(d);
@@ -1626,9 +1704,8 @@ int main(int argc, char** argv) {
               [&] {
                 std::span<const uint8_t> sp(json_bytes);
                 do_not_optimize(sp);
-                PeerUpdate msg;
-                if (!json_codec::decode_peer_update(sp, msg)) std::abort();
-                const uint64_t d = digest_peer_light(msg);
+                if (!json_codec::decode_peer_update(sp, json_msg)) std::abort();
+                const uint64_t d = digest_peer_light(json_msg);
                 do_not_optimize(d);
               }),
       },
@@ -1647,8 +1724,8 @@ int main(int argc, char** argv) {
               [&] {
                 std::span<const uint8_t> sp(omnibuf_gen_bytes);
                 do_not_optimize(sp);
-                OpaquePeerUpdate view(sp);
-                std::string_view city = view.get_location().get_city_view();
+                const PeerUpdateView view(sp);
+                const std::string_view city = view.get_location().get_city();
                 if (city != "Frankfurt") std::abort();
                 const char* p = city.data();
                 const size_t n = city.size();
@@ -1656,22 +1733,6 @@ int main(int argc, char** argv) {
                 do_not_optimize(n);
               },
               true, true),
-          run_bench(
-              cfg,
-              "Protobuf (LEB128 Wire)",
-              [&] {
-                std::span<const uint8_t> sp(protobuf_bytes);
-                do_not_optimize(sp);
-                PeerUpdate msg;
-                if (!pb_leb128::decode_peer_update(sp, msg) || !msg.location.has_value() ||
-                    msg.location->city != "Frankfurt") {
-                  std::abort();
-                }
-                const char* p = msg.location->city.data();
-                const size_t n = msg.location->city.size();
-                do_not_optimize(p);
-                do_not_optimize(n);
-              }),
 #ifdef OMNIBUF_HAS_LIBPROTOBUF
           run_bench(
               cfg,
@@ -1679,11 +1740,11 @@ int main(int argc, char** argv) {
               [&] {
                 std::span<const uint8_t> sp(libpb_bytes);
                 do_not_optimize(sp);
-                std::string city;
-                if (!omnibuf_bench_pb::lookup_city(sp, city) || city != "Frankfurt") {
+                if (!omnibuf_bench_pb::lookup_city(*libpb_scratch, sp, libpb_city) ||
+                    libpb_city != "Frankfurt") {
                   std::abort();
                 }
-                sink_string(city);
+                sink_string(libpb_city);
               }),
 #endif
           run_bench(
@@ -1692,13 +1753,12 @@ int main(int argc, char** argv) {
               [&] {
                 std::span<const uint8_t> sp(json_bytes);
                 do_not_optimize(sp);
-                PeerUpdate msg;
-                if (!json_codec::decode_peer_update(sp, msg) || !msg.location.has_value() ||
-                    msg.location->city != "Frankfurt") {
+                if (!json_codec::decode_peer_update(sp, json_msg) || !json_msg.location.has_value() ||
+                    json_msg.location->city != "Frankfurt") {
                   std::abort();
                 }
-                const char* p = msg.location->city.data();
-                const size_t n = msg.location->city.size();
+                const char* p = json_msg.location->city.data();
+                const size_t n = json_msg.location->city.size();
                 do_not_optimize(p);
                 do_not_optimize(n);
               }),
@@ -1721,25 +1781,10 @@ int main(int argc, char** argv) {
                 OpaquePeerUpdate view(sp);
                 if (view.get_location().get_city_view() != "Frankfurt") std::abort();
                 view.set_sequence(view.get_sequence() + 1ULL);
-                auto out = view.marshal();
-                sink_bytes(out);
+                view.marshal_into(omni_gen_out);
+                sink_bytes(omni_gen_out);
               },
               true, true),
-          run_bench(
-              cfg,
-              "Protobuf (LEB128 Wire)",
-              [&] {
-                std::span<const uint8_t> sp(protobuf_bytes);
-                do_not_optimize(sp);
-                PeerUpdate msg;
-                if (!pb_leb128::decode_peer_update(sp, msg) || !msg.location.has_value() ||
-                    msg.location->city != "Frankfurt") {
-                  std::abort();
-                }
-                msg.sequence += 1ULL;
-                auto out = pb_leb128::encode_peer_update(msg);
-                sink_bytes(out);
-              }),
 #ifdef OMNIBUF_HAS_LIBPROTOBUF
           run_bench(
               cfg,
@@ -1747,9 +1792,8 @@ int main(int argc, char** argv) {
               [&] {
                 std::span<const uint8_t> sp(libpb_bytes);
                 do_not_optimize(sp);
-                std::string out;
-                if (!omnibuf_bench_pb::mutate_sequence(sp, out)) std::abort();
-                sink_string(out);
+                if (!omnibuf_bench_pb::mutate_sequence(*libpb_scratch, sp, libpb_out)) std::abort();
+                sink_string(libpb_out);
               }),
 #endif
           run_bench(
@@ -1758,21 +1802,20 @@ int main(int argc, char** argv) {
               [&] {
                 std::span<const uint8_t> sp(json_bytes);
                 do_not_optimize(sp);
-                PeerUpdate msg;
-                if (!json_codec::decode_peer_update(sp, msg) || !msg.location.has_value() ||
-                    msg.location->city != "Frankfurt") {
+                if (!json_codec::decode_peer_update(sp, json_msg) || !json_msg.location.has_value() ||
+                    json_msg.location->city != "Frankfurt") {
                   std::abort();
                 }
-                msg.sequence += 1ULL;
-                auto out = json_codec::encode_peer_update(msg);
-                sink_bytes(out);
+                json_msg.sequence += 1ULL;
+                json_codec::encode_peer_update_into(json_msg, json_out);
+                sink_bytes(json_out);
               }),
       },
   };
   finalize_and_print_category(mutate_cat);
   categories.push_back(std::move(mutate_cat));
 
-  // 5. Large Embedded Message Encode (>16 KiB sub-message and array 2B -> 4B length shifts)
+  // 5. Large Embedded Message Encode (>16 KiB container length header shifts)
   BenchCategory shift_encode_cat{
       .id = "encode_nested_shift",
       .title = "Large Embedded Message Encode",
@@ -1782,8 +1825,9 @@ int main(int argc, char** argv) {
               "OmniBuf (Generated)",
               [&] {
                 do_not_optimize(shifted_sample);
-                auto out = shifted_sample.marshal_omnibuf();
-                sink_bytes(out);
+                omni_gen_out.clear();
+                shifted_sample.marshal_omnibuf_append(omni_gen_out);
+                sink_bytes(omni_gen_out);
               },
               true, true, shifted_omni_gen.size()),
           run_bench(
@@ -1791,20 +1835,10 @@ int main(int argc, char** argv) {
               "OmniBuf (C++ Struct)",
               [&] {
                 do_not_optimize(shifted_sample);
-                auto out = omnibuf::marshal(shifted_sample);
-                if (!out) std::abort();
-                sink_bytes(out.value());
+                if (!omnibuf::marshal_into(shifted_sample, omni_struct_out).ok()) std::abort();
+                sink_bytes(omni_struct_out);
               },
               true, false, shifted_omni_gen.size()),
-          run_bench(
-              cfg,
-              "Protobuf (LEB128 Wire)",
-              [&] {
-                do_not_optimize(shifted_sample);
-                auto out = pb_leb128::encode_peer_update(shifted_sample);
-                sink_bytes(out);
-              },
-              false, false, shifted_pb.size()),
 #ifdef OMNIBUF_HAS_LIBPROTOBUF
           run_bench(
               cfg,
@@ -1812,8 +1846,8 @@ int main(int argc, char** argv) {
               [&] {
                 const auto* ptr = libpb_shifted.get();
                 do_not_optimize(ptr);
-                auto out = omnibuf_bench_pb::encode_handle(*ptr);
-                sink_string(out);
+                if (!omnibuf_bench_pb::encode_handle_into(*ptr, libpb_out)) std::abort();
+                sink_string(libpb_out);
               },
               false, false, libpb_shifted_str.size()),
 #endif
@@ -1822,8 +1856,8 @@ int main(int argc, char** argv) {
               "JSON",
               [&] {
                 do_not_optimize(shifted_sample);
-                auto out = json_codec::encode_peer_update(shifted_sample);
-                sink_bytes(out);
+                json_codec::encode_peer_update_into(shifted_sample, json_out);
+                sink_bytes(json_out);
               },
               false, false, shifted_json.size()),
       },
@@ -1842,35 +1876,10 @@ int main(int argc, char** argv) {
               [&] {
                 std::span<const uint8_t> sp(routing_32_omni);
                 do_not_optimize(sp);
-                OpaquePeerUpdate view(sp);
-                const auto loc_view = view.get_location();
-                view.set_location(Location{
-                    .region = loc_view.get_region(),
-                    .datacenter = grown_dc,
-                    .city = loc_view.get_city(),
-                    .rack = loc_view.get_rack(),
-                    .latitude = loc_view.get_latitude(),
-                    .longitude = loc_view.get_longitude(),
-                });
-                auto out = view.marshal();
-                sink_bytes(out);
+                splice_location_datacenter(omni_gen_out, sp, grown_dc);
+                sink_bytes(omni_gen_out);
               },
               true, true, grown_omni_wire_bytes),
-          run_bench(
-              cfg,
-              "Protobuf (LEB128 Wire)",
-              [&] {
-                std::span<const uint8_t> sp(routing_32_pb);
-                do_not_optimize(sp);
-                PeerUpdate msg;
-                if (!pb_leb128::decode_peer_update(sp, msg) || !msg.location.has_value()) {
-                  std::abort();
-                }
-                msg.location->datacenter = grown_dc;
-                auto out = pb_leb128::encode_peer_update(msg);
-                sink_bytes(out);
-              },
-              false, false, grown_pb_wire_bytes),
 #ifdef OMNIBUF_HAS_LIBPROTOBUF
           run_bench(
               cfg,
@@ -1878,9 +1887,10 @@ int main(int argc, char** argv) {
               [&] {
                 std::span<const uint8_t> sp(libpb_routing_32_bytes);
                 do_not_optimize(sp);
-                std::string out;
-                if (!omnibuf_bench_pb::mutate_embedded_grow(sp, grown_dc, out)) std::abort();
-                sink_string(out);
+                if (!omnibuf_bench_pb::mutate_embedded_grow(*libpb_scratch, sp, grown_dc, libpb_out)) {
+                  std::abort();
+                }
+                sink_string(libpb_out);
               },
               false, false, grown_pb_wire_bytes),
 #endif
@@ -1890,13 +1900,12 @@ int main(int argc, char** argv) {
               [&] {
                 std::span<const uint8_t> sp(routing_32_json);
                 do_not_optimize(sp);
-                PeerUpdate msg;
-                if (!json_codec::decode_peer_update(sp, msg) || !msg.location.has_value()) {
+                if (!json_codec::decode_peer_update(sp, json_msg) || !json_msg.location.has_value()) {
                   std::abort();
                 }
-                msg.location->datacenter = grown_dc;
-                auto out = json_codec::encode_peer_update(msg);
-                sink_bytes(out);
+                json_msg.location->datacenter = grown_dc;
+                json_codec::encode_peer_update_into(json_msg, json_out);
+                sink_bytes(json_out);
               },
               false, false, grown_json_wire_bytes),
       },

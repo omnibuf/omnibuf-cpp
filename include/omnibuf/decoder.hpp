@@ -845,6 +845,53 @@ template <typename VecT>
   return p == body.size();
 }
 
+// Replaces dst in-place, reusing existing element string capacities across reused messages.
+template <typename VecT>
+[[nodiscard]] inline bool assign_string_arr_body(VecT& dst,
+                                                 std::span<const uint8_t> body,
+                                                 DecodeState* state = nullptr) {
+  const auto hdr = parse_array_header(body);
+  if (!hdr.ok || hdr.elem_wt != WireString) return false;
+  if (state && !state->charge_elements(hdr.count)) return false;
+  size_t p = hdr.pos;
+  const size_t existing_sz = dst.size();
+  if (hdr.count > existing_sz) {
+    dst.reserve(bounded_reserve_target(dst.capacity(), existing_sz, hdr.count - existing_sz));
+  }
+  const size_t reuse_n = std::min(existing_sz, hdr.count);
+  if (hdr.count >= 4 && body.size() - p >= 32 &&
+      detail::is_ascii_simd(body.data() + p, body.size() - p)) {
+    for (size_t i = 0; i < reuse_n; ++i) {
+      const auto s_res = read_len_slice_fast(body, p, 0);
+      if (!s_res) return false;
+      dst[i].assign(reinterpret_cast<const char*>(s_res.ptr), s_res.len);
+      p = s_res.next_pos;
+    }
+    for (size_t i = reuse_n; i < hdr.count; ++i) {
+      const auto s_res = read_len_slice_fast(body, p, 0);
+      if (!s_res) return false;
+      dst.emplace_back(reinterpret_cast<const char*>(s_res.ptr), s_res.len);
+      p = s_res.next_pos;
+    }
+    if (hdr.count < existing_sz) dst.resize(hdr.count);
+    return p == body.size();
+  }
+  for (size_t i = 0; i < reuse_n; ++i) {
+    const auto s_res = read_str_slice_fast(body, p);
+    if (!s_res) return false;
+    dst[i].assign(reinterpret_cast<const char*>(s_res.ptr), s_res.len);
+    p = s_res.next_pos;
+  }
+  for (size_t i = reuse_n; i < hdr.count; ++i) {
+    const auto s_res = read_str_slice_fast(body, p);
+    if (!s_res) return false;
+    dst.emplace_back(reinterpret_cast<const char*>(s_res.ptr), s_res.len);
+    p = s_res.next_pos;
+  }
+  if (hdr.count < existing_sz) dst.resize(hdr.count);
+  return p == body.size();
+}
+
 template <typename VecT>
 [[nodiscard]] inline bool append_bytes_arr_body(VecT& dst,
                                                 std::span<const uint8_t> body,
@@ -860,6 +907,35 @@ template <typename VecT>
     dst.emplace_back(b_res.ptr, b_res.ptr + b_res.len);
     p = b_res.next_pos;
   }
+  return p == body.size();
+}
+
+template <typename VecT>
+[[nodiscard]] inline bool assign_bytes_arr_body(VecT& dst,
+                                                std::span<const uint8_t> body,
+                                                DecodeState* state = nullptr) {
+  const auto hdr = parse_array_header(body);
+  if (!hdr.ok || hdr.elem_wt != WireBytes) return false;
+  if (state && !state->charge_elements(hdr.count)) return false;
+  size_t p = hdr.pos;
+  const size_t existing_sz = dst.size();
+  if (hdr.count > existing_sz) {
+    dst.reserve(bounded_reserve_target(dst.capacity(), existing_sz, hdr.count - existing_sz));
+  }
+  const size_t reuse_n = std::min(existing_sz, hdr.count);
+  for (size_t i = 0; i < reuse_n; ++i) {
+    const auto b_res = read_len_slice_fast(body, p, 0);
+    if (!b_res) return false;
+    dst[i].assign(b_res.ptr, b_res.ptr + b_res.len);
+    p = b_res.next_pos;
+  }
+  for (size_t i = reuse_n; i < hdr.count; ++i) {
+    const auto b_res = read_len_slice_fast(body, p, 0);
+    if (!b_res) return false;
+    dst.emplace_back(b_res.ptr, b_res.ptr + b_res.len);
+    p = b_res.next_pos;
+  }
+  if (hdr.count < existing_sz) dst.resize(hdr.count);
   return p == body.size();
 }
 
@@ -894,6 +970,42 @@ template <typename VecT>
   if (!hdr.ok || hdr.elem_wt != WireString) return false;
   if (state && !state->charge_elements(hdr.count)) return false;
   size_t p = hdr.pos;
+  if (hdr.count <= 4096u) [[likely]] {
+    const size_t old_sz = dst.size();
+    dst.resize(old_sz + hdr.count);
+    auto* out = dst.data() + old_sz;
+    if (hdr.count >= 4 && body.size() - p >= 32 &&
+        detail::is_ascii_simd(body.data() + p, body.size() - p)) {
+      for (size_t i = 0; i < hdr.count; ++i) {
+        const auto s_res = read_len_slice_fast(body, p, 0);
+        if (!s_res) [[unlikely]] {
+          dst.resize(old_sz);
+          return false;
+        }
+        out[i] = std::string_view(reinterpret_cast<const char*>(s_res.ptr), s_res.len);
+        p = s_res.next_pos;
+      }
+      if (p != body.size()) [[unlikely]] {
+        dst.resize(old_sz);
+        return false;
+      }
+      return true;
+    }
+    for (size_t i = 0; i < hdr.count; ++i) {
+      const auto s_res = read_str_slice_fast(body, p);
+      if (!s_res) [[unlikely]] {
+        dst.resize(old_sz);
+        return false;
+      }
+      out[i] = std::string_view(reinterpret_cast<const char*>(s_res.ptr), s_res.len);
+      p = s_res.next_pos;
+    }
+    if (p != body.size()) [[unlikely]] {
+      dst.resize(old_sz);
+      return false;
+    }
+    return true;
+  }
   dst.reserve(bounded_reserve_target(dst.capacity(), dst.size(), hdr.count));
   if (hdr.count >= 4 && body.size() - p >= 32 &&
       detail::is_ascii_simd(body.data() + p, body.size() - p)) {
@@ -922,6 +1034,25 @@ template <typename VecT>
   if (!hdr.ok || hdr.elem_wt != WireBytes) return false;
   if (state && !state->charge_elements(hdr.count)) return false;
   size_t p = hdr.pos;
+  if (hdr.count <= 4096u) [[likely]] {
+    const size_t old_sz = dst.size();
+    dst.resize(old_sz + hdr.count);
+    auto* out = dst.data() + old_sz;
+    for (size_t i = 0; i < hdr.count; ++i) {
+      const auto b_res = read_len_slice_fast(body, p, 0);
+      if (!b_res) [[unlikely]] {
+        dst.resize(old_sz);
+        return false;
+      }
+      out[i] = std::span<const uint8_t>(b_res.ptr, b_res.len);
+      p = b_res.next_pos;
+    }
+    if (p != body.size()) [[unlikely]] {
+      dst.resize(old_sz);
+      return false;
+    }
+    return true;
+  }
   dst.reserve(bounded_reserve_target(dst.capacity(), dst.size(), hdr.count));
   for (size_t i = 0; i < hdr.count; ++i) {
     const auto b_res = read_len_slice_fast(body, p, 0);
@@ -930,6 +1061,83 @@ template <typename VecT>
     p = b_res.next_pos;
   }
   return p == body.size();
+}
+
+template <typename VecT>
+[[nodiscard]] inline bool assign_string_view_arr_body(VecT& dst,
+                                                      std::span<const uint8_t> body,
+                                                      DecodeState* state = nullptr) {
+  const auto hdr = parse_array_header(body);
+  if (!hdr.ok || hdr.elem_wt != WireString) return false;
+  if (state && !state->charge_elements(hdr.count)) return false;
+  size_t p = hdr.pos;
+  if (hdr.count <= 4096u) [[likely]] {
+    if (dst.size() != hdr.count) dst.resize(hdr.count);
+    auto* out = dst.data();
+    if (hdr.count >= 4 && body.size() - p >= 32 &&
+        detail::is_ascii_simd(body.data() + p, body.size() - p)) {
+      for (size_t i = 0; i < hdr.count; ++i) {
+        const auto s_res = read_len_slice_fast(body, p, 0);
+        if (!s_res) [[unlikely]] {
+          dst.clear();
+          return false;
+        }
+        out[i] = std::string_view(reinterpret_cast<const char*>(s_res.ptr), s_res.len);
+        p = s_res.next_pos;
+      }
+      if (p != body.size()) [[unlikely]] {
+        dst.clear();
+        return false;
+      }
+      return true;
+    }
+    for (size_t i = 0; i < hdr.count; ++i) {
+      const auto s_res = read_str_slice_fast(body, p);
+      if (!s_res) [[unlikely]] {
+        dst.clear();
+        return false;
+      }
+      out[i] = std::string_view(reinterpret_cast<const char*>(s_res.ptr), s_res.len);
+      p = s_res.next_pos;
+    }
+    if (p != body.size()) [[unlikely]] {
+      dst.clear();
+      return false;
+    }
+    return true;
+  }
+  dst.clear();
+  return append_string_view_arr_body(dst, body, nullptr);
+}
+
+template <typename VecT>
+[[nodiscard]] inline bool assign_bytes_view_arr_body(VecT& dst,
+                                                     std::span<const uint8_t> body,
+                                                     DecodeState* state = nullptr) {
+  const auto hdr = parse_array_header(body);
+  if (!hdr.ok || hdr.elem_wt != WireBytes) return false;
+  if (state && !state->charge_elements(hdr.count)) return false;
+  size_t p = hdr.pos;
+  if (hdr.count <= 4096u) [[likely]] {
+    if (dst.size() != hdr.count) dst.resize(hdr.count);
+    auto* out = dst.data();
+    for (size_t i = 0; i < hdr.count; ++i) {
+      const auto b_res = read_len_slice_fast(body, p, 0);
+      if (!b_res) [[unlikely]] {
+        dst.clear();
+        return false;
+      }
+      out[i] = std::span<const uint8_t>(b_res.ptr, b_res.len);
+      p = b_res.next_pos;
+    }
+    if (p != body.size()) [[unlikely]] {
+      dst.clear();
+      return false;
+    }
+    return true;
+  }
+  dst.clear();
+  return append_bytes_view_arr_body(dst, body, nullptr);
 }
 
 template <typename VecT>
@@ -1048,6 +1256,104 @@ template <typename VecT>
     }
   }
   return p == n;
+}
+
+template <typename VecT>
+[[nodiscard]] inline bool assign_uint_arr_body(VecT& dst,
+                                               std::span<const uint8_t> body,
+                                               DecodeState* state = nullptr) {
+  using T = typename VecT::value_type;
+  const auto hdr = parse_array_header(body);
+  if (!hdr.ok || hdr.elem_wt != WireUint) return false;
+  if (state && !state->charge_elements(hdr.count)) return false;
+  const uint8_t* const base = body.data();
+  const size_t n = body.size();
+  size_t p = hdr.pos;
+  if (hdr.count <= 4096u) [[likely]] {
+    if (dst.size() != hdr.count) dst.resize(hdr.count);
+    T* out = dst.data();
+    size_t i = 0;
+    while (i < hdr.count) {
+      if constexpr (std::is_same_v<T, uint32_t>) {
+        if (hdr.count - i >= 8u && n - p >= 8u && (base[p] & 1u) != 0u) {
+          const size_t k =
+              detail::decode_1b_varints_u32(base + p, out + i, std::min(n - p, hdr.count - i));
+          if (k > 0) {
+            p += k;
+            i += k;
+            continue;
+          }
+        }
+      }
+      uint64_t v = 0;
+      if (!read_varint_fast(base, n, p, v)) [[unlikely]] {
+        dst.clear();
+        return false;
+      }
+      if constexpr (std::is_enum_v<T>) {
+        out[i] = static_cast<T>(static_cast<std::underlying_type_t<T>>(v));
+      } else {
+        out[i] = static_cast<T>(v);
+      }
+      ++i;
+    }
+    if (p != n) [[unlikely]] {
+      dst.clear();
+      return false;
+    }
+    return true;
+  }
+  dst.clear();
+  return append_uint_arr_body(dst, body, nullptr);
+}
+
+template <typename VecT>
+[[nodiscard]] inline bool assign_sint_arr_body(VecT& dst,
+                                               std::span<const uint8_t> body,
+                                               DecodeState* state = nullptr) {
+  using T = typename VecT::value_type;
+  const auto hdr = parse_array_header(body);
+  if (!hdr.ok || hdr.elem_wt != WireSint) return false;
+  if (state && !state->charge_elements(hdr.count)) return false;
+  const uint8_t* const base = body.data();
+  const size_t n = body.size();
+  size_t p = hdr.pos;
+  if (hdr.count <= 4096u) [[likely]] {
+    if (dst.size() != hdr.count) dst.resize(hdr.count);
+    T* out = dst.data();
+    size_t i = 0;
+    while (i < hdr.count) {
+      if constexpr (std::is_same_v<T, int32_t>) {
+        if (hdr.count - i >= 8u && n - p >= 8u && (base[p] & 1u) != 0u) {
+          const size_t k =
+              detail::decode_1b_varints_i32(base + p, out + i, std::min(n - p, hdr.count - i));
+          if (k > 0) {
+            p += k;
+            i += k;
+            continue;
+          }
+        }
+      }
+      uint64_t v = 0;
+      if (!read_varint_fast(base, n, p, v)) [[unlikely]] {
+        dst.clear();
+        return false;
+      }
+      if constexpr (std::is_enum_v<T>) {
+        out[i] = static_cast<T>(static_cast<std::underlying_type_t<T>>(decode_zigzag(v)));
+      } else {
+        out[i] = static_cast<T>(decode_zigzag(v));
+      }
+      ++i;
+    }
+    if (p != n) [[unlikely]] {
+      dst.clear();
+      return false;
+    }
+    return true;
+  }
+  dst.clear();
+  return append_sint_arr_body(dst, body, nullptr);
 }
 
 template <typename VecT>

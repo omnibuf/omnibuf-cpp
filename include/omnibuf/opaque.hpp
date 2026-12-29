@@ -142,6 +142,52 @@ struct OpaqueArena {
   return result;
 }
 
+// Fast O(1) header-hopping locator for infallible Opaque/View get_* paths.
+[[nodiscard]] inline LocatedField locate_field_mask_fast(std::span<const uint8_t> packet,
+                                                         uint32_t target_field,
+                                                         uint16_t exp_mask) noexcept {
+  if (target_field == 0) return {};
+  size_t pos = 0;
+  const size_t n = packet.size();
+  const uint8_t* const base = packet.data();
+  LocatedField result{};
+
+  while (pos < n) {
+    uint32_t fnum = 0;
+    uint8_t wt = 0;
+    const uint8_t b0 = base[pos];
+    if ((b0 & 1u) != 0) [[likely]] {
+      fnum = static_cast<uint32_t>(b0 >> 5);
+      wt = static_cast<uint8_t>((b0 >> 1) & 0x0Fu);
+      ++pos;
+    } else if ((b0 & 2u) != 0 && pos + 2 <= n) {
+      const uint16_t u = static_cast<uint16_t>(read_u16_le(base + pos) >> 2);
+      fnum = static_cast<uint32_t>(u >> 4);
+      wt = static_cast<uint8_t>(u & 0x0Fu);
+      pos += 2;
+    } else {
+      const auto [tag, tn] = decode_varint(packet.subspan(pos));
+      if (tn == 0 || (tag >> 4) > MAX_FIELD_NUMBER) return {};
+      fnum = static_cast<uint32_t>(tag >> 4);
+      wt = static_cast<uint8_t>(tag & 0x0Fu);
+      pos += tn;
+    }
+
+    if (fnum == 0 && wt != WireSubMsg) return {};
+    if (fnum == target_field && (exp_mask & (uint16_t{1} << wt)) != 0) {
+      result.val_slice = packet.subspan(pos);
+      result.wire_type = wt;
+      result.ok = true;
+    }
+
+    const auto skip_res = fast_skip_value(packet, pos, wt);
+    if (!skip_res.ok) return {};
+    pos = skip_res.next_pos;
+  }
+  result.packet_valid = true;
+  return result;
+}
+
 [[nodiscard]] inline LocatedField locate_oneof_field(
     std::span<const uint8_t> packet,
     uint32_t target_field,
@@ -354,7 +400,7 @@ struct NextContainerResult {
 // Lazy zero-decode scalar, string, bytes, submsg, array, and map readers.
 [[nodiscard]] inline std::pair<uint64_t, bool> read_uint(std::span<const uint8_t> packet,
                                                          uint32_t field_num) {
-  const auto loc = locate_field_mask(packet, field_num, uint16_t{1} << WireUint);
+  const auto loc = locate_field_mask_fast(packet, field_num, uint16_t{1} << WireUint);
   if (!loc.ok) return {0, false};
   const auto [v, n] = decode_varint(loc.val_slice);
   return {v, n > 0};
@@ -362,7 +408,7 @@ struct NextContainerResult {
 
 [[nodiscard]] inline std::pair<int64_t, bool> read_sint(std::span<const uint8_t> packet,
                                                         uint32_t field_num) {
-  const auto loc = locate_field_mask(packet, field_num, uint16_t{1} << WireSint);
+  const auto loc = locate_field_mask_fast(packet, field_num, uint16_t{1} << WireSint);
   if (!loc.ok) return {0, false};
   const auto [v, n] = decode_varint(loc.val_slice);
   if (n == 0) return {0, false};
@@ -371,7 +417,7 @@ struct NextContainerResult {
 
 [[nodiscard]] inline std::pair<bool, bool> read_bool(std::span<const uint8_t> packet,
                                                      uint32_t field_num) {
-  const auto loc = locate_field_mask(
+  const auto loc = locate_field_mask_fast(
       packet, field_num, (uint16_t{1} << WireBoolFalse) | (uint16_t{1} << WireBoolTrue));
   if (!loc.ok) return {false, false};
   return {loc.wire_type == WireBoolTrue, true};
@@ -379,42 +425,42 @@ struct NextContainerResult {
 
 [[nodiscard]] inline std::pair<uint32_t, bool> read_fixed32(std::span<const uint8_t> packet,
                                                             uint32_t field_num) {
-  const auto loc = locate_field_mask(packet, field_num, uint16_t{1} << WireFixed32);
+  const auto loc = locate_field_mask_fast(packet, field_num, uint16_t{1} << WireFixed32);
   if (!loc.ok || loc.val_slice.size() < 4) return {0, false};
   return {read_u32_le(loc.val_slice.data()), true};
 }
 
 [[nodiscard]] inline std::pair<int32_t, bool> read_sfixed32(std::span<const uint8_t> packet,
                                                             uint32_t field_num) {
-  const auto loc = locate_field_mask(packet, field_num, uint16_t{1} << WireSfixed32);
+  const auto loc = locate_field_mask_fast(packet, field_num, uint16_t{1} << WireSfixed32);
   if (!loc.ok || loc.val_slice.size() < 4) return {0, false};
   return {static_cast<int32_t>(read_u32_le(loc.val_slice.data())), true};
 }
 
 [[nodiscard]] inline std::pair<float, bool> read_float32(std::span<const uint8_t> packet,
                                                          uint32_t field_num) {
-  const auto loc = locate_field_mask(packet, field_num, uint16_t{1} << WireFloat32);
+  const auto loc = locate_field_mask_fast(packet, field_num, uint16_t{1} << WireFloat32);
   if (!loc.ok || loc.val_slice.size() < 4) return {0.0f, false};
   return {bits_to_float32(read_u32_le(loc.val_slice.data())), true};
 }
 
 [[nodiscard]] inline std::pair<uint64_t, bool> read_fixed64(std::span<const uint8_t> packet,
                                                             uint32_t field_num) {
-  const auto loc = locate_field_mask(packet, field_num, uint16_t{1} << WireFixed64);
+  const auto loc = locate_field_mask_fast(packet, field_num, uint16_t{1} << WireFixed64);
   if (!loc.ok || loc.val_slice.size() < 8) return {0, false};
   return {read_u64_le(loc.val_slice.data()), true};
 }
 
 [[nodiscard]] inline std::pair<int64_t, bool> read_sfixed64(std::span<const uint8_t> packet,
                                                             uint32_t field_num) {
-  const auto loc = locate_field_mask(packet, field_num, uint16_t{1} << WireSfixed64);
+  const auto loc = locate_field_mask_fast(packet, field_num, uint16_t{1} << WireSfixed64);
   if (!loc.ok || loc.val_slice.size() < 8) return {0, false};
   return {static_cast<int64_t>(read_u64_le(loc.val_slice.data())), true};
 }
 
 [[nodiscard]] inline std::pair<double, bool> read_float64(std::span<const uint8_t> packet,
                                                           uint32_t field_num) {
-  const auto loc = locate_field_mask(packet, field_num, uint16_t{1} << WireFloat64);
+  const auto loc = locate_field_mask_fast(packet, field_num, uint16_t{1} << WireFloat64);
   if (!loc.ok || loc.val_slice.size() < 8) return {0.0, false};
   return {bits_to_float64(read_u64_le(loc.val_slice.data())), true};
 }
@@ -422,13 +468,11 @@ struct NextContainerResult {
 [[nodiscard]] inline std::pair<std::string_view, bool> read_string_view(
     std::span<const uint8_t> packet,
     uint32_t field_num) {
-  const auto loc = locate_field_mask(packet, field_num, uint16_t{1} << WireString);
+  const auto loc = locate_field_mask_fast(packet, field_num, uint16_t{1} << WireString);
   if (!loc.ok || loc.val_slice.empty()) return {{}, false};
-  const auto [s_len, sn] = decode_varint(loc.val_slice);
-  if (sn == 0 || s_len > static_cast<uint64_t>(loc.val_slice.size() - sn)) return {{}, false};
-  const auto body = loc.val_slice.subspan(sn, static_cast<size_t>(s_len));
-  if (!is_valid_utf8(body)) return {{}, false};
-  return {std::string_view(reinterpret_cast<const char*>(body.data()), body.size()), true};
+  const auto sr = read_str_slice_fast(loc.val_slice, 0);
+  if (!sr) return {{}, false};
+  return {std::string_view(reinterpret_cast<const char*>(sr.ptr), sr.len), true};
 }
 
 [[nodiscard]] inline std::pair<std::string, bool> read_string(std::span<const uint8_t> packet,
@@ -441,11 +485,11 @@ struct NextContainerResult {
 [[nodiscard]] inline std::pair<std::span<const uint8_t>, bool> read_bytes_view(
     std::span<const uint8_t> packet,
     uint32_t field_num) {
-  const auto loc = locate_field_mask(packet, field_num, uint16_t{1} << WireBytes);
+  const auto loc = locate_field_mask_fast(packet, field_num, uint16_t{1} << WireBytes);
   if (!loc.ok || loc.val_slice.empty()) return {{}, false};
-  const auto [b_len, bn] = decode_varint(loc.val_slice);
-  if (bn == 0 || b_len > static_cast<uint64_t>(loc.val_slice.size() - bn)) return {{}, false};
-  return {loc.val_slice.subspan(bn, static_cast<size_t>(b_len)), true};
+  const auto br = read_len_slice_fast(loc.val_slice, 0, 0);
+  if (!br) return {{}, false};
+  return {br.span(), true};
 }
 
 [[nodiscard]] inline std::pair<std::vector<uint8_t>, bool> read_bytes(
@@ -1519,6 +1563,116 @@ template <bool DeepValidate, bool FastSkip, bool SkipZeroBit, typename MapSlotFn
     dst.reserve(dst.size() + n + 160);
   }
 
+  // Fast single-word dirty mask path (<= 64 fields, the common case).
+  if (dirty_words.size() == 1) [[likely]] {
+    const uint64_t dirty0 = SkipZeroBit ? (dirty_words[0] & ~uint64_t{1}) : dirty_words[0];
+    uint64_t emitted0 = 0;
+    DecodeState val_state{};
+    size_t pos = 0;
+    size_t clean_start = 0;
+    const uint8_t* const base = raw.data();
+
+    while (pos < n) {
+      const size_t field_start = pos;
+      uint32_t fnum = 0;
+      uint8_t wt = 0;
+      const uint8_t b0 = base[pos];
+      if ((b0 & 1u) != 0) [[likely]] {
+        fnum = static_cast<uint32_t>(b0 >> 5);
+        wt = static_cast<uint8_t>((b0 >> 1) & 0x0Fu);
+        ++pos;
+      } else if ((b0 & 2u) != 0 && pos + 2 <= n) {
+        const uint16_t u = static_cast<uint16_t>(read_u16_le(base + pos) >> 2);
+        fnum = static_cast<uint32_t>(u >> 4);
+        wt = static_cast<uint8_t>(u & 0x0Fu);
+        pos += 2;
+      } else {
+        const auto [tag, tn] = decode_varint(raw.subspan(pos));
+        if (tn == 0 || (tag >> 4) > MAX_FIELD_NUMBER) {
+          dst.resize(orig_dst_size);
+          return Error{"omnibuf: corrupt or truncated tag in splice_fields_into"};
+        }
+        fnum = static_cast<uint32_t>(tag >> 4);
+        wt = static_cast<uint8_t>(tag & 0x0Fu);
+        pos += tn;
+      }
+
+      if (fnum == 0) [[unlikely]] {
+        if constexpr (DeepValidate || !FastSkip) {
+          auto f0 = validate_field0(raw, pos, wt, 0, val_state);
+          if (!f0) {
+            dst.resize(orig_dst_size);
+            return Error{f0.error()};
+          }
+          pos = f0.value();
+        } else {
+          if (wt != WireSubMsg) {
+            dst.resize(orig_dst_size);
+            return Error{"omnibuf: invalid Field #0 wire type"};
+          }
+          const auto sk = fast_skip_value(raw, pos, wt);
+          if (!sk.ok) {
+            dst.resize(orig_dst_size);
+            return Error{"omnibuf: truncated Field #0"};
+          }
+          pos = sk.next_pos;
+        }
+      } else if constexpr (DeepValidate) {
+        auto vr = validate_value(raw, pos, wt, 0, val_state);
+        if (!vr) {
+          dst.resize(orig_dst_size);
+          return Error{vr.error()};
+        }
+        pos = vr.value();
+      } else {
+        const auto skip_res =
+            FastSkip ? fast_skip_value(raw, pos, wt) : skip_value_checked(raw, pos, wt);
+        if (!skip_res.ok) [[unlikely]] {
+          dst.resize(orig_dst_size);
+          return Error{"omnibuf: corrupt or truncated field payload in splice_fields_into"};
+        }
+        pos = skip_res.next_pos;
+      }
+      const size_t field_end = pos;
+
+      const int64_t slot_i = static_cast<int64_t>(map_fnum_to_slot(fnum));
+      if (slot_i >= 0 && static_cast<uint64_t>(slot_i) < slot_limit && slot_i < 64) {
+        const uint64_t bit = uint64_t{1} << static_cast<unsigned>(slot_i);
+        if ((dirty0 & bit) != 0) [[unlikely]] {
+          if (clean_start < field_start) {
+            dst.insert(dst.end(), base + clean_start, base + field_start);
+          }
+          if ((emitted0 & bit) == 0) {
+            if (const char* err = invoke_append_dirty(append_dirty_slot, dst,
+                                                      static_cast<size_t>(slot_i))) {
+              dst.resize(orig_dst_size);
+              return Error{err};
+            }
+            emitted0 |= bit;
+          }
+          clean_start = field_end;
+        }
+      }
+    }
+
+    if (clean_start < n) {
+      dst.insert(dst.end(), base + clean_start, base + n);
+    }
+
+    uint64_t rem = dirty0 & ~emitted0;
+    while (rem != 0) {
+      const int bit_idx = std::countr_zero(rem);
+      if (static_cast<uint64_t>(bit_idx) >= slot_limit) break;
+      if (const char* err =
+              invoke_append_dirty(append_dirty_slot, dst, static_cast<size_t>(bit_idx))) {
+        dst.resize(orig_dst_size);
+        return Error{err};
+      }
+      rem &= (rem - 1u);
+    }
+    return Result<void>::success();
+  }
+
   std::array<uint64_t, 4> inline_emitted{};
   std::vector<uint64_t> heap_emitted;
   std::span<uint64_t> emitted;
@@ -1617,8 +1771,7 @@ template <bool DeepValidate, bool FastSkip, bool SkipZeroBit, typename MapSlotFn
       const bool in_range = slot < slot_limit && (!SkipZeroBit || slot != 0);
       if (in_range && is_dirty(slot)) {
         if (clean_start < field_start) {
-          dst.insert(dst.end(), raw.begin() + static_cast<ptrdiff_t>(clean_start),
-                     raw.begin() + static_cast<ptrdiff_t>(field_start));
+          dst.insert(dst.end(), raw.data() + clean_start, raw.data() + field_start);
         }
         if (!is_emitted(slot)) {
           if (const char* err = invoke_append_dirty(append_dirty_slot, dst, slot)) {
@@ -1635,8 +1788,7 @@ template <bool DeepValidate, bool FastSkip, bool SkipZeroBit, typename MapSlotFn
   }
 
   if (clean_start < n) {
-    dst.insert(dst.end(), raw.begin() + static_cast<ptrdiff_t>(clean_start),
-               raw.begin() + static_cast<ptrdiff_t>(n));
+    dst.insert(dst.end(), raw.data() + clean_start, raw.data() + n);
   }
 
   for (size_t w = 0; w < dirty_words.size(); ++w) {
@@ -1817,6 +1969,371 @@ template <typename AppendDirtyFn>
                            dst_backing.begin() + static_cast<ptrdiff_t>(prefix_len));
   splice_fields_into(out, raw, dirty_mask, max_field, std::forward<AppendDirtyFn>(append_dirty));
   return out;
+}
+
+namespace detail {
+
+inline void patch_container_len_hint(std::vector<uint8_t>& dst,
+                                     size_t len_pos,
+                                     bool reserved_4b) {
+  if (!reserved_4b) [[likely]] {
+    backpatch_container_len(dst, len_pos);
+    return;
+  }
+  if (len_pos > dst.size() || dst.size() - len_pos < 4) [[unlikely]] {
+    throw std::logic_error("omnibuf: invalid 4-byte container length slot");
+  }
+  const uint64_t sub_len = static_cast<uint64_t>(dst.size() - (len_pos + 4));
+  if (sub_len > 16383u && sub_len <= 536870911u) [[likely]] {
+    write_u32_le(dst.data() + len_pos, static_cast<uint32_t>((sub_len << 3) | 4u));
+    return;
+  }
+  if (sub_len <= 16383u) {
+    write_u16_le(dst.data() + len_pos, static_cast<uint16_t>((sub_len << 2) | 2u));
+    std::memmove(dst.data() + len_pos + 2, dst.data() + len_pos + 4,
+                 static_cast<size_t>(sub_len));
+    dst.resize(dst.size() - 2);
+    return;
+  }
+  const size_t old_size = dst.size();
+  if (old_size > SIZE_MAX - 5) [[unlikely]] {
+    throw std::length_error("omnibuf: buffer size overflow");
+  }
+  dst.resize(old_size + 5);
+  std::memmove(dst.data() + len_pos + 9, dst.data() + len_pos + 4, old_size - (len_pos + 4));
+  dst[len_pos] = 0x00;
+  write_u64_le(dst.data() + len_pos + 1, sub_len);
+}
+
+template <bool DeepValidate, typename AppendChildFn>
+[[nodiscard]] inline Result<void> splice_submsg_field_into_impl(
+    std::vector<uint8_t>& dst,
+    std::span<const uint8_t> raw,
+    uint32_t parent_field,
+    uint32_t child_field,
+    AppendChildFn&& append_child,
+    size_t child_size_hint) {
+  if (parent_field == 0 || parent_field > MAX_FIELD_NUMBER || child_field == 0 ||
+      child_field > MAX_FIELD_NUMBER) {
+    return Error{"omnibuf: invalid field number in splice_submsg_field_into"};
+  }
+  const size_t orig_dst_size = dst.size();
+  const size_t n = raw.size();
+  std::vector<uint8_t> raw_copy;
+  if (n > 0 && dst.capacity() > 0) {
+    const uintptr_t dst_start = reinterpret_cast<uintptr_t>(dst.data());
+    const uintptr_t dst_end = dst_start + dst.capacity();
+    const uintptr_t raw_start = reinterpret_cast<uintptr_t>(raw.data());
+    const uintptr_t raw_end = raw_start + n;
+    if (dst_start < raw_end && raw_start < dst_end) {
+      raw_copy.assign(raw.begin(), raw.end());
+      raw = raw_copy;
+    }
+  }
+  if (n <= SIZE_MAX - 64 && child_size_hint <= SIZE_MAX - (n + 64) &&
+      dst.size() <= SIZE_MAX - (n + child_size_hint + 64) &&
+      dst.capacity() < dst.size() + n + child_size_hint + 64) {
+    dst.reserve(dst.size() + n + child_size_hint + 64);
+  }
+
+  auto splice_child_body = [&](std::span<const uint8_t> sub_body) -> Result<void> {
+    const size_t expected_len =
+        (sub_body.size() <= SIZE_MAX - child_size_hint) ? (sub_body.size() + child_size_hint)
+                                                        : sub_body.size();
+    const bool use_4b = expected_len > 16383u;
+    append_tag(dst, parent_field, WireSubMsg);
+    const size_t len_pos = dst.size();
+    if (use_4b) {
+      const uint8_t zeros[4] = {0, 0, 0, 0};
+      dst.insert(dst.end(), zeros, zeros + 4);
+    } else {
+      const uint8_t zeros[2] = {0, 0};
+      dst.insert(dst.end(), zeros, zeros + 2);
+    }
+
+    const size_t sn = sub_body.size();
+    size_t spos = 0;
+    size_t sclean = 0;
+    bool child_emitted = false;
+    DecodeState sub_state{};
+    while (spos < sn) {
+      const size_t cf_start = spos;
+      uint32_t cfnum = 0;
+      uint8_t cwt = 0;
+      const uint8_t b0 = sub_body[spos];
+      if ((b0 & 1u) != 0) [[likely]] {
+        cfnum = static_cast<uint32_t>(b0 >> 5);
+        cwt = static_cast<uint8_t>((b0 >> 1) & 0x0Fu);
+        ++spos;
+      } else if ((b0 & 2u) != 0 && spos + 2 <= sn) {
+        const uint16_t u = static_cast<uint16_t>(read_u16_le(sub_body.data() + spos) >> 2);
+        cfnum = static_cast<uint32_t>(u >> 4);
+        cwt = static_cast<uint8_t>(u & 0x0Fu);
+        spos += 2;
+      } else {
+        const auto [tag, tn] = decode_varint(sub_body.subspan(spos));
+        if (tn == 0 || (tag >> 4) > MAX_FIELD_NUMBER) {
+          dst.resize(orig_dst_size);
+          return Error{"omnibuf: corrupt tag in submessage splice"};
+        }
+        cfnum = static_cast<uint32_t>(tag >> 4);
+        cwt = static_cast<uint8_t>(tag & 0x0Fu);
+        spos += tn;
+      }
+
+      if (cfnum == 0) {
+        if constexpr (DeepValidate) {
+          auto f0 = validate_field0(sub_body, spos, cwt, 1, sub_state);
+          if (!f0) {
+            dst.resize(orig_dst_size);
+            return Error{f0.error()};
+          }
+          spos = f0.value();
+        } else {
+          if (cwt != WireSubMsg) {
+            dst.resize(orig_dst_size);
+            return Error{"omnibuf: invalid Field #0 wire type in submessage"};
+          }
+          const auto sk = fast_skip_value(sub_body, spos, cwt);
+          if (!sk.ok) {
+            dst.resize(orig_dst_size);
+            return Error{"omnibuf: truncated Field #0 in submessage"};
+          }
+          spos = sk.next_pos;
+        }
+      } else if constexpr (DeepValidate) {
+        auto vr = validate_value(sub_body, spos, cwt, 1, sub_state);
+        if (!vr) {
+          dst.resize(orig_dst_size);
+          return Error{vr.error()};
+        }
+        spos = vr.value();
+      } else {
+        const auto sk = fast_skip_value(sub_body, spos, cwt);
+        if (!sk.ok) {
+          dst.resize(orig_dst_size);
+          return Error{"omnibuf: truncated field in submessage splice"};
+        }
+        spos = sk.next_pos;
+      }
+
+      if (cfnum == child_field) {
+        if (sclean < cf_start) {
+          dst.insert(dst.end(), sub_body.data() + sclean, sub_body.data() + cf_start);
+        }
+        if (!child_emitted) {
+          if (const char* err = invoke_append_dirty(append_child, dst, child_field)) {
+            dst.resize(orig_dst_size);
+            return Error{err};
+          }
+          child_emitted = true;
+        }
+        sclean = spos;
+      }
+    }
+    if (sclean < sn) {
+      dst.insert(dst.end(), sub_body.data() + sclean, sub_body.data() + sn);
+    }
+    if (!child_emitted) {
+      if (const char* err = invoke_append_dirty(append_child, dst, child_field)) {
+        dst.resize(orig_dst_size);
+        return Error{err};
+      }
+    }
+    patch_container_len_hint(dst, len_pos, use_4b);
+    return Result<void>::success();
+  };
+
+  DecodeState val_state{};
+  size_t pos = 0;
+  size_t first_parent_start = 0;
+  size_t first_parent_end = 0;
+  std::span<const uint8_t> first_parent_body{};
+  size_t parent_count = 0;
+  std::vector<uint8_t> merged_parent;
+
+  while (pos < n) {
+    const size_t field_start = pos;
+    uint32_t fnum = 0;
+    uint8_t wt = 0;
+    const uint8_t b0 = raw[pos];
+    if ((b0 & 1u) != 0) [[likely]] {
+      fnum = static_cast<uint32_t>(b0 >> 5);
+      wt = static_cast<uint8_t>((b0 >> 1) & 0x0Fu);
+      ++pos;
+    } else if ((b0 & 2u) != 0 && pos + 2 <= n) {
+      const uint16_t u = static_cast<uint16_t>(read_u16_le(raw.data() + pos) >> 2);
+      fnum = static_cast<uint32_t>(u >> 4);
+      wt = static_cast<uint8_t>(u & 0x0Fu);
+      pos += 2;
+    } else {
+      const auto [tag, tn] = decode_varint(raw.subspan(pos));
+      if (tn == 0 || (tag >> 4) > MAX_FIELD_NUMBER) {
+        dst.resize(orig_dst_size);
+        return Error{"omnibuf: corrupt or truncated tag in splice_submsg_field_into"};
+      }
+      fnum = static_cast<uint32_t>(tag >> 4);
+      wt = static_cast<uint8_t>(tag & 0x0Fu);
+      pos += tn;
+    }
+
+    if (fnum == 0) {
+      if constexpr (DeepValidate) {
+        auto f0 = validate_field0(raw, pos, wt, 0, val_state);
+        if (!f0) {
+          dst.resize(orig_dst_size);
+          return Error{f0.error()};
+        }
+        pos = f0.value();
+      } else {
+        if (wt != WireSubMsg) {
+          dst.resize(orig_dst_size);
+          return Error{"omnibuf: invalid Field #0 wire type"};
+        }
+        const auto sk = fast_skip_value(raw, pos, wt);
+        if (!sk.ok) {
+          dst.resize(orig_dst_size);
+          return Error{"omnibuf: truncated Field #0"};
+        }
+        pos = sk.next_pos;
+      }
+      continue;
+    }
+
+    if (fnum == parent_field && wt == WireSubMsg) {
+      const auto sl = read_len_slice_fast(raw, pos, 0);
+      if (!sl) {
+        dst.resize(orig_dst_size);
+        return Error{sl.err};
+      }
+      if (parent_count == 0) {
+        first_parent_start = field_start;
+        first_parent_end = sl.next_pos;
+        first_parent_body = sl.span();
+        parent_count = 1;
+      } else {
+        if (parent_count == 1) {
+          merged_parent.assign(first_parent_body.begin(), first_parent_body.end());
+        }
+        merged_parent.insert(merged_parent.end(), sl.ptr, sl.ptr + sl.len);
+        ++parent_count;
+      }
+      pos = sl.next_pos;
+      continue;
+    }
+
+    if constexpr (DeepValidate) {
+      auto vr = validate_value(raw, pos, wt, 0, val_state);
+      if (!vr) {
+        dst.resize(orig_dst_size);
+        return Error{vr.error()};
+      }
+      pos = vr.value();
+    } else {
+      const auto sk = fast_skip_value(raw, pos, wt);
+      if (!sk.ok) {
+        dst.resize(orig_dst_size);
+        return Error{"omnibuf: truncated field in splice_submsg_field_into"};
+      }
+      pos = sk.next_pos;
+    }
+  }
+
+  if (parent_count == 1) [[likely]] {
+    if (first_parent_start > 0) {
+      dst.insert(dst.end(), raw.data(), raw.data() + first_parent_start);
+    }
+    auto res = splice_child_body(first_parent_body);
+    if (!res) return res;
+    if (first_parent_end < n) {
+      dst.insert(dst.end(), raw.data() + first_parent_end, raw.data() + n);
+    }
+    return Result<void>::success();
+  }
+
+  if (parent_count == 0) {
+    if (n > 0) {
+      dst.insert(dst.end(), raw.data(), raw.data() + n);
+    }
+    return splice_child_body({});
+  }
+
+  // Rare path: parent_field appeared in multiple WireSubMsg segments; emit merged spliced
+  // parent at the first occurrence and drop subsequent duplicate segments.
+  size_t emit_pos = 0;
+  size_t clean_start = 0;
+  bool parent_emitted = false;
+  while (emit_pos < n) {
+    const size_t field_start = emit_pos;
+    uint32_t fnum = 0;
+    uint8_t wt = 0;
+    const uint8_t b0 = raw[emit_pos];
+    if ((b0 & 1u) != 0) [[likely]] {
+      fnum = static_cast<uint32_t>(b0 >> 5);
+      wt = static_cast<uint8_t>((b0 >> 1) & 0x0Fu);
+      ++emit_pos;
+    } else if ((b0 & 2u) != 0 && emit_pos + 2 <= n) {
+      const uint16_t u = static_cast<uint16_t>(read_u16_le(raw.data() + emit_pos) >> 2);
+      fnum = static_cast<uint32_t>(u >> 4);
+      wt = static_cast<uint8_t>(u & 0x0Fu);
+      emit_pos += 2;
+    } else {
+      const auto [tag, tn] = decode_varint(raw.subspan(emit_pos));
+      fnum = static_cast<uint32_t>(tag >> 4);
+      wt = static_cast<uint8_t>(tag & 0x0Fu);
+      emit_pos += tn;
+    }
+    const auto sk = fast_skip_value(raw, emit_pos, wt);
+    emit_pos = sk.next_pos;
+    if (fnum == parent_field && wt == WireSubMsg) {
+      if (clean_start < field_start) {
+        dst.insert(dst.end(), raw.data() + clean_start, raw.data() + field_start);
+      }
+      if (!parent_emitted) {
+        auto res = splice_child_body(merged_parent);
+        if (!res) return res;
+        parent_emitted = true;
+      }
+      clean_start = emit_pos;
+    }
+  }
+  if (clean_start < n) {
+    dst.insert(dst.end(), raw.data() + clean_start, raw.data() + n);
+  }
+  return Result<void>::success();
+}
+
+}  // namespace detail
+
+// Zero-decode single-pass nested submessage field splicer.
+// Patches child_field inside parent_field (WireSubMsg) directly into dst with automatic
+// 2B/4B container length header promotion and zero intermediate submessage struct decoding.
+template <typename AppendChildFn>
+[[nodiscard]] inline Result<void> try_splice_submsg_field_into(
+    std::vector<uint8_t>& dst,
+    std::span<const uint8_t> raw,
+    uint32_t parent_field,
+    uint32_t child_field,
+    AppendChildFn&& append_child,
+    size_t child_size_hint = 0) {
+  return detail::splice_submsg_field_into_impl<true>(
+      dst, raw, parent_field, child_field, std::forward<AppendChildFn>(append_child),
+      child_size_hint);
+}
+
+template <typename AppendChildFn>
+inline void splice_submsg_field_into(std::vector<uint8_t>& dst,
+                                     std::span<const uint8_t> raw,
+                                     uint32_t parent_field,
+                                     uint32_t child_field,
+                                     AppendChildFn&& append_child,
+                                     size_t child_size_hint = 0) {
+  auto res = detail::splice_submsg_field_into_impl<false>(
+      dst, raw, parent_field, child_field, std::forward<AppendChildFn>(append_child),
+      child_size_hint);
+  if (!res) {
+    throw std::invalid_argument(res.error());
+  }
 }
 
 }  // namespace omnibuf

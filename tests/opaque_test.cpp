@@ -221,15 +221,28 @@ void test_opaque_and_view_getters_exception_specification() {
   const std::vector<uint8_t> pkt = wm.marshal_omnibuf({.self_describing = true});
   omnibuf::test::OpaqueWideMessage opaque(pkt);
 
+  // Infallible get_f1() reads directly without allocating a field-offset directory.
+  int32_t opaque_val = 0;
+  omnibuf_test::g_fail_allocs.store(true, std::memory_order_relaxed);
+  try {
+    opaque_val = opaque.get_f1();
+  } catch (...) {
+    omnibuf_test::g_fail_allocs.store(false, std::memory_order_relaxed);
+    throw;
+  }
+  omnibuf_test::g_fail_allocs.store(false, std::memory_order_relaxed);
+  EXPECT_MSG(opaque_val == 77, "OpaqueWideMessage::get_f1() did not read f1 without heap allocation");
+
+  // Validating try_get_f1() builds the offset directory and propagates std::bad_alloc.
   bool caught_bad_alloc = false;
   omnibuf_test::g_fail_allocs.store(true, std::memory_order_relaxed);
   try {
-    (void)opaque.get_f1();
+    (void)opaque.try_get_f1();
   } catch (const std::bad_alloc&) {
     caught_bad_alloc = true;
   }
   omnibuf_test::g_fail_allocs.store(false, std::memory_order_relaxed);
-  EXPECT_MSG(caught_bad_alloc, "OpaqueWideMessage::get_f1() did not propagate std::bad_alloc");
+  EXPECT_MSG(caught_bad_alloc, "OpaqueWideMessage::try_get_f1() did not propagate std::bad_alloc");
 
   // View getter validates Field #0 in-place with zero heap allocations.
   omnibuf::test::WideMessageView view(pkt);
@@ -454,6 +467,204 @@ void test_opaque_arena_move_assign_and_loop_scoped_children() {
   }
 }
 
+void test_splice_submsg_field_into_growth_alias_and_duplicate_parent() {
+  using omnibuf::bench::Location;
+  using omnibuf::bench::Neighbor;
+  using omnibuf::bench::PeerUpdate;
+
+  PeerUpdate orig;
+  orig.asn = 64512;
+  orig.router_id = "edge-rtr-fra01.core.backbone.net";
+  orig.active = true;
+  orig.uptime_sec = 1849203;
+  orig.rssi_dbm = -62;
+  orig.cpu_load = 0.42875;
+  orig.tags = {"tier1", "ebgp"};
+  orig.prefixes = {167772160u, 172032000u};
+  orig.location = Location{
+      .region = "eu-central-1",
+      .datacenter = "FRA-FR5",
+      .city = "Frankfurt",
+      .rack = 42,
+      .latitude = 50.1109f,
+      .longitude = 8.6821f,
+  };
+  orig.neighbors = {
+      Neighbor{.peer_asn = 3356, .router = "ae0.fra1.level3.net", .latency_us = 850, .established = true},
+  };
+  orig.sequence = 9876543210ULL;
+
+  const std::vector<uint8_t> raw = orig.marshal_omnibuf();
+  const std::string grown_dc(20480, 'd');
+
+  // 1. 2B -> 4B container length promotion inside nested submessage.
+  std::vector<uint8_t> spliced;
+  auto res = omnibuf::try_splice_submsg_field_into(
+      spliced, raw, 9u, 2u,
+      [&](std::vector<uint8_t>& out, uint32_t) -> const char* {
+        if (!omnibuf::is_valid_utf8(grown_dc)) return "omnibuf: invalid UTF-8";
+        omnibuf::append_tag(out, 2u, omnibuf::WireString);
+        omnibuf::append_varint(out, grown_dc.size());
+        const auto* bytes = reinterpret_cast<const uint8_t*>(grown_dc.data());
+        out.insert(out.end(), bytes, bytes + grown_dc.size());
+        return nullptr;
+      },
+      grown_dc.size() + 8u);
+  EXPECT_MSG(res.ok(), "try_splice_submsg_field_into should succeed on 2B->4B growth");
+
+  PeerUpdate decoded;
+  EXPECT(decoded.unmarshal_omnibuf(spliced).ok());
+  PeerUpdate expected = orig;
+  expected.location->datacenter = grown_dc;
+  EXPECT_MSG(decoded == expected, "spliced grown submessage must match expected PeerUpdate");
+
+  // 2. Self-aliased dst/raw splice preserves prefix and does not corrupt raw.
+  std::vector<uint8_t> aliased = raw;
+  const std::string replacement_city = "Berlin";
+  omnibuf::splice_submsg_field_into(
+      aliased, std::span<const uint8_t>(aliased), 9u, 3u,
+      [&](std::vector<uint8_t>& out, uint32_t) -> const char* {
+        omnibuf::append_tag(out, 3u, omnibuf::WireString);
+        omnibuf::append_varint(out, replacement_city.size());
+        const auto* bytes = reinterpret_cast<const uint8_t*>(replacement_city.data());
+        out.insert(out.end(), bytes, bytes + replacement_city.size());
+        return nullptr;
+      });
+  // aliased now contains [raw][spliced_raw]; decode tail slice.
+  PeerUpdate aliased_decoded;
+  EXPECT(aliased_decoded.unmarshal_omnibuf(
+             std::span<const uint8_t>(aliased).subspan(raw.size()))
+             .ok());
+  EXPECT(aliased_decoded.location.has_value());
+  EXPECT(aliased_decoded.location->city == "Berlin");
+  EXPECT(aliased_decoded.location->datacenter == "FRA-FR5");
+
+  // 3. Duplicate parent submessage segments are merged cleanly on splice.
+  std::vector<uint8_t> seg1;
+  omnibuf::append_tag(seg1, 1u, omnibuf::WireString);
+  omnibuf::append_varint(seg1, 6u);
+  seg1.insert(seg1.end(), {'u', 's', '-', 'e', 'a', '1'});
+  std::vector<uint8_t> seg2;
+  omnibuf::append_tag(seg2, 3u, omnibuf::WireString);
+  omnibuf::append_varint(seg2, 3u);
+  seg2.insert(seg2.end(), {'N', 'Y', 'C'});
+
+  std::vector<uint8_t> multi_parent;
+  omnibuf::append_tag(multi_parent, 9u, omnibuf::WireSubMsg);
+  omnibuf::append_varint(multi_parent, seg1.size());
+  multi_parent.insert(multi_parent.end(), seg1.begin(), seg1.end());
+  omnibuf::append_tag(multi_parent, 9u, omnibuf::WireSubMsg);
+  omnibuf::append_varint(multi_parent, seg2.size());
+  multi_parent.insert(multi_parent.end(), seg2.begin(), seg2.end());
+
+  std::vector<uint8_t> merged_out;
+  omnibuf::splice_submsg_field_into(
+      merged_out, multi_parent, 9u, 2u,
+      [](std::vector<uint8_t>& out, uint32_t) -> const char* {
+        omnibuf::append_tag(out, 2u, omnibuf::WireString);
+        omnibuf::append_varint(out, 3u);
+        out.insert(out.end(), {'D', 'C', '1'});
+        return nullptr;
+      });
+  PeerUpdate merged_dec;
+  EXPECT(merged_dec.unmarshal_omnibuf(merged_out).ok());
+  EXPECT(merged_dec.location.has_value());
+  EXPECT(merged_dec.location->region == "us-ea1");
+  EXPECT(merged_dec.location->datacenter == "DC1");
+  EXPECT(merged_dec.location->city == "NYC");
+}
+
+void test_borrowed_struct_fast_path_fallback_and_utf8() {
+  using omnibuf::bench::Location;
+  using omnibuf::bench::Neighbor;
+  using omnibuf::bench::PeerUpdate;
+  using omnibuf::bench::PeerUpdateBorrowed;
+
+  PeerUpdate orig;
+  orig.asn = 64512;
+  orig.router_id = "edge-rtr-fra01.core.backbone.net";
+  orig.active = true;
+  orig.uptime_sec = 1849203;
+  orig.rssi_dbm = -62;
+  orig.cpu_load = 0.42875;
+  orig.tags = {"tier1", "ebgp", "eu-central", "ixp-de-cix"};
+  orig.prefixes = {167772160u, 172032000u};
+  orig.location = Location{
+      .region = "eu-central-1",
+      .datacenter = "FRA-Equinix-FR5",
+      .city = "Frankfurt",
+      .rack = 42,
+      .latitude = 50.1109f,
+      .longitude = 8.6821f,
+  };
+  orig.neighbors = {
+      Neighbor{.peer_asn = 3356, .router = "ae0.fra1.level3.net", .latency_us = 850, .established = true},
+      Neighbor{.peer_asn = 174,
+               .router = "be2040.ccr41.fra03.atlas.cogentco.com",
+               .latency_us = 1120,
+               .established = false},
+  };
+  orig.sequence = 9876543210ULL;
+
+  const std::vector<uint8_t> raw = orig.marshal_omnibuf();
+  PeerUpdateBorrowed borrowed;
+  EXPECT(borrowed.unmarshal_omnibuf(raw).ok());
+  EXPECT(borrowed.asn == orig.asn);
+  EXPECT(borrowed.router_id == orig.router_id);
+  EXPECT(borrowed.location.has_value());
+  EXPECT(borrowed.location->city == "Frankfurt");
+  EXPECT(borrowed.neighbors.size() == 2u);
+  EXPECT(borrowed.neighbors[1].router == "be2040.ccr41.fra03.atlas.cogentco.com");
+  EXPECT(borrowed.sequence == orig.sequence);
+
+  // Reusing borrowed across a sparse/out-of-order packet must clear unseen fields.
+  std::vector<uint8_t> sparse;
+  omnibuf::append_tag(sparse, 11u, omnibuf::WireUint);
+  omnibuf::append_varint(sparse, 77u);
+  omnibuf::append_tag(sparse, 1u, omnibuf::WireUint);
+  omnibuf::append_varint(sparse, 123u);
+  EXPECT(borrowed.unmarshal_omnibuf(sparse).ok());
+  EXPECT(borrowed.asn == 123u);
+  EXPECT(borrowed.sequence == 77u);
+  EXPECT(borrowed.router_id.empty());
+  EXPECT(borrowed.tags.empty());
+  EXPECT(!borrowed.location.has_value());
+  EXPECT(borrowed.neighbors.empty());
+
+  // DecodeOptions budgets apply to borrowed decode as well.
+  omnibuf::DecodeOptions tight;
+  tight.max_total_elements = 2;
+  EXPECT(!borrowed.unmarshal_omnibuf(raw, tight).ok());
+
+  // Fused UTF-8 writer boundary lengths (0..65) + valid multibyte + invalid UTF-8.
+  const std::array<size_t, 12> lens = {0, 1, 2, 3, 4, 7, 8, 16, 17, 32, 33, 64};
+  for (size_t len : lens) {
+    const std::string s(len, 'a');
+    std::array<uint8_t, 128> buf{};
+    uint8_t* end = omnibuf::write_utf8_len_bytes_raw(buf.data(), s.data(), s.size());
+    EXPECT(end != nullptr);
+    const auto sr = omnibuf::read_str_slice_fast(
+        std::span<const uint8_t>(buf.data(), static_cast<size_t>(end - buf.data())), 0);
+    EXPECT(sr && sr.len == len &&
+           std::string_view(reinterpret_cast<const char*>(sr.ptr), sr.len) == s);
+  }
+  {
+    const std::string mb = "hello-\xE2\x9C\x93-world";
+    std::array<uint8_t, 64> buf{};
+    uint8_t* end = omnibuf::write_utf8_len_bytes_raw(buf.data(), mb.data(), mb.size());
+    EXPECT(end != nullptr);
+    const auto sr = omnibuf::read_str_slice_fast(
+        std::span<const uint8_t>(buf.data(), static_cast<size_t>(end - buf.data())), 0);
+    EXPECT(sr && std::string_view(reinterpret_cast<const char*>(sr.ptr), sr.len) == mb);
+  }
+  {
+    const std::string bad = "bad-\xFF-utf8";
+    std::array<uint8_t, 64> buf{};
+    uint8_t* end = omnibuf::write_utf8_len_bytes_raw(buf.data(), bad.data(), bad.size());
+    EXPECT(end == nullptr);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -466,6 +677,8 @@ int main() {
   RUN_CASE(test_read_submsg_validates_segment_boundaries);
   RUN_CASE(test_read_int_at_out_of_bounds_guards);
   RUN_CASE(test_opaque_arena_move_assign_and_loop_scoped_children);
+  RUN_CASE(test_splice_submsg_field_into_growth_alias_and_duplicate_parent);
+  RUN_CASE(test_borrowed_struct_fast_path_fallback_and_utf8);
 
   std::printf("\nOpaque Test Summary: %d passed, %d failed\n", omnibuf_test::g_passed,
               omnibuf_test::g_failed);

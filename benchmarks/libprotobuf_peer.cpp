@@ -117,6 +117,8 @@ struct PeerHandle {
 
 void PeerHandleDeleter::operator()(PeerHandle* p) const noexcept { delete p; }
 
+PeerHandlePtr make_empty_handle() { return PeerHandlePtr(new PeerHandle()); }
+
 PeerHandlePtr make_sample_handle() {
   PeerHandlePtr h(new PeerHandle());
   populate_sample(h->msg);
@@ -150,6 +152,11 @@ std::string encode_handle(const PeerHandle& h) {
   return out;
 }
 
+bool encode_handle_into(const PeerHandle& h, std::string& out) {
+  out.clear();
+  return h.msg.SerializeToString(&out);
+}
+
 bool decode_and_checksum(std::span<const uint8_t> wire, uint64_t& checksum_out) {
   libpb::bench::PeerUpdate msg;
   if (!msg.ParseFromArray(wire.data(), static_cast<int>(wire.size()))) {
@@ -159,8 +166,8 @@ bool decode_and_checksum(std::span<const uint8_t> wire, uint64_t& checksum_out) 
   return true;
 }
 
-bool decode_and_digest(std::span<const uint8_t> wire, uint64_t& digest_out) {
-  libpb::bench::PeerUpdate msg;
+bool decode_and_digest(PeerHandle& scratch, std::span<const uint8_t> wire, uint64_t& digest_out) {
+  auto& msg = scratch.msg;
   if (!msg.ParseFromArray(wire.data(), static_cast<int>(wire.size()))) {
     return false;
   }
@@ -180,33 +187,36 @@ bool decode_and_digest(std::span<const uint8_t> wire, uint64_t& digest_out) {
   return true;
 }
 
-bool lookup_city(std::span<const uint8_t> wire, std::string& city_out) {
-  libpb::bench::PeerUpdate msg;
+bool lookup_city(PeerHandle& scratch, std::span<const uint8_t> wire, std::string& city_out) {
+  auto& msg = scratch.msg;
   if (!msg.ParseFromArray(wire.data(), static_cast<int>(wire.size())) || !msg.has_location()) {
     return false;
   }
-  city_out = msg.location().city();
+  city_out.assign(msg.location().city());
   return true;
 }
 
-bool mutate_sequence(std::span<const uint8_t> wire, std::string& out_wire) {
-  libpb::bench::PeerUpdate msg;
+bool mutate_sequence(PeerHandle& scratch, std::span<const uint8_t> wire, std::string& out_wire) {
+  auto& msg = scratch.msg;
   if (!msg.ParseFromArray(wire.data(), static_cast<int>(wire.size())) || !msg.has_location() ||
       msg.location().city() != "Frankfurt") {
     return false;
   }
   msg.set_sequence(msg.sequence() + 1ULL);
+  out_wire.clear();
   return msg.SerializeToString(&out_wire);
 }
 
-bool mutate_embedded_grow(std::span<const uint8_t> wire,
+bool mutate_embedded_grow(PeerHandle& scratch,
+                          std::span<const uint8_t> wire,
                           std::string_view grown_dc,
                           std::string& out_wire) {
-  libpb::bench::PeerUpdate msg;
+  auto& msg = scratch.msg;
   if (!msg.ParseFromArray(wire.data(), static_cast<int>(wire.size())) || !msg.has_location()) {
     return false;
   }
   msg.mutable_location()->set_datacenter(grown_dc.data(), grown_dc.size());
+  out_wire.clear();
   return msg.SerializeToString(&out_wire);
 }
 

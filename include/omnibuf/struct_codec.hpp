@@ -522,10 +522,23 @@ template <uint32_t FieldNum, typename ValT, WireOverride Override>
   } else if constexpr (wt == WireFloat64) {
     w.write_tagged_u64<FieldNum, WireFloat64>(float64_to_bits(val));
   } else if constexpr (wt == WireString) {
+    const size_t slen = val.size();
+    if (slen <= 64u) [[likely]] {
+      constexpr uint64_t kTag = (static_cast<uint64_t>(FieldNum) << 4) | WireString;
+      constexpr size_t kTagLen = varint_size(kTag);
+      w.ensure(kTagLen + 9u + slen);
+      uint8_t* p = write_const_varint_raw<kTag>(w.raw_cur());
+      p = write_utf8_len_bytes_raw(p, val.data(), slen);
+      if (p == nullptr) [[unlikely]] {
+        return "omnibuf: string field contains invalid UTF-8";
+      }
+      w.set_raw_cur(p);
+      return nullptr;
+    }
     if (!is_valid_utf8(val)) [[unlikely]] {
       return "omnibuf: string field contains invalid UTF-8";
     }
-    w.write_tagged_bytes<FieldNum, WireString>(val.data(), val.size());
+    w.write_tagged_bytes<FieldNum, WireString>(val.data(), slen);
   } else if constexpr (wt == WireBytes) {
     w.write_tagged_bytes<FieldNum, WireBytes>(val.data(), val.size());
   }
@@ -1056,29 +1069,39 @@ template <WireOverride Override, WireOverride KeyOverride, typename ContainerT>
 [[nodiscard]] inline const char* decode_vector_body(std::span<const uint8_t> body,
                                                     ContainerT& field_ref,
                                                     int depth,
-                                                    DecodeState& state) {
+                                                    DecodeState& state,
+                                                    bool replace = false) {
   using Elem = typename ContainerT::value_type;
   if constexpr (std::is_same_v<Elem, std::string_view>) {
-    if (!append_string_view_arr_body(field_ref, body, &state)) [[unlikely]] {
+    const bool ok = replace ? assign_string_view_arr_body(field_ref, body, &state)
+                            : append_string_view_arr_body(field_ref, body, &state);
+    if (!ok) [[unlikely]] {
       return "omnibuf: invalid string_view array";
     }
     return nullptr;
   } else if constexpr (IsBasicString<Elem>::value) {
-    if (!append_string_arr_body(field_ref, body, &state)) [[unlikely]] {
+    const bool ok = replace ? assign_string_arr_body(field_ref, body, &state)
+                            : append_string_arr_body(field_ref, body, &state);
+    if (!ok) [[unlikely]] {
       return "omnibuf: invalid string array";
     }
     return nullptr;
   } else if constexpr (std::is_same_v<Elem, std::span<const uint8_t>>) {
-    if (!append_bytes_view_arr_body(field_ref, body, &state)) [[unlikely]] {
+    const bool ok = replace ? assign_bytes_view_arr_body(field_ref, body, &state)
+                            : append_bytes_view_arr_body(field_ref, body, &state);
+    if (!ok) [[unlikely]] {
       return "omnibuf: invalid bytes_view array";
     }
     return nullptr;
   } else if constexpr (IsByteVector<Elem>::value) {
-    if (!append_bytes_arr_body(field_ref, body, &state)) [[unlikely]] {
+    const bool ok = replace ? assign_bytes_arr_body(field_ref, body, &state)
+                            : append_bytes_arr_body(field_ref, body, &state);
+    if (!ok) [[unlikely]] {
       return "omnibuf: invalid bytes array";
     }
     return nullptr;
   } else if constexpr (std::is_same_v<Elem, bool>) {
+    if (replace) field_ref.clear();
     if (!append_bool_arr_body(field_ref, body, &state)) [[unlikely]] {
       return "omnibuf: invalid bool array";
     }
@@ -1086,12 +1109,16 @@ template <WireOverride Override, WireOverride KeyOverride, typename ContainerT>
   } else {
     constexpr uint8_t exp_elem_wt = container_value_wire_type<Elem, Override>();
     if constexpr (exp_elem_wt == WireUint && (std::integral<Elem> || std::is_enum_v<Elem>)) {
-      if (!append_uint_arr_body(field_ref, body, &state)) [[unlikely]] {
+      const bool ok = replace ? assign_uint_arr_body(field_ref, body, &state)
+                              : append_uint_arr_body(field_ref, body, &state);
+      if (!ok) [[unlikely]] {
         return "omnibuf: invalid uint array";
       }
       return nullptr;
     } else if constexpr (exp_elem_wt == WireSint && (std::integral<Elem> || std::is_enum_v<Elem>)) {
-      if (!append_sint_arr_body(field_ref, body, &state)) [[unlikely]] {
+      const bool ok = replace ? assign_sint_arr_body(field_ref, body, &state)
+                              : append_sint_arr_body(field_ref, body, &state);
+      if (!ok) [[unlikely]] {
         return "omnibuf: invalid sint array";
       }
       return nullptr;
@@ -1099,6 +1126,7 @@ template <WireOverride Override, WireOverride KeyOverride, typename ContainerT>
                          !IsBox<Elem>::value && !IsArrayVectorV<Elem> && !IsAnyMapV<Elem> &&
                          (exp_elem_wt == WireFixed32 || exp_elem_wt == WireSfixed32 ||
                           exp_elem_wt == WireFloat32)) {
+      if (replace) field_ref.clear();
       if (!append_fixed32_arr_body(field_ref, body, exp_elem_wt, &state)) [[unlikely]] {
         return "omnibuf: invalid 32-bit fixed array";
       }
@@ -1107,6 +1135,7 @@ template <WireOverride Override, WireOverride KeyOverride, typename ContainerT>
                          !IsBox<Elem>::value && !IsArrayVectorV<Elem> && !IsAnyMapV<Elem> &&
                          (exp_elem_wt == WireFixed64 || exp_elem_wt == WireSfixed64 ||
                           exp_elem_wt == WireFloat64)) {
+      if (replace) field_ref.clear();
       if (!append_fixed64_arr_body(field_ref, body, exp_elem_wt, &state)) [[unlikely]] {
         return "omnibuf: invalid 64-bit fixed array";
       }
@@ -1122,6 +1151,32 @@ template <WireOverride Override, WireOverride KeyOverride, typename ContainerT>
       size_t p = hdr.pos;
       if constexpr (RegisteredStruct<Elem>) {
         if (hdr.count <= 64u) [[likely]] {
+          if (replace) {
+            const size_t existing_sz = field_ref.size();
+            const size_t reuse_n = std::min(existing_sz, hdr.count);
+            if (hdr.count != existing_sz) {
+              field_ref.resize(hdr.count);
+            }
+            Elem* out = field_ref.data();
+            for (size_t i = 0; i < reuse_n; ++i) {
+              const auto elem_slice = read_len_slice_fast(body, p, 0);
+              if (!elem_slice) [[unlikely]] return elem_slice.err;
+              const char* err =
+                  decode_struct_body(elem_slice.span(), out[i], depth + 1, false, state, false);
+              if (err != nullptr) [[unlikely]] return err;
+              p = elem_slice.next_pos;
+            }
+            for (size_t i = reuse_n; i < hdr.count; ++i) {
+              const auto elem_slice = read_len_slice_fast(body, p, 0);
+              if (!elem_slice) [[unlikely]] return elem_slice.err;
+              const char* err =
+                  decode_struct_body(elem_slice.span(), out[i], depth + 1, false, state, true);
+              if (err != nullptr) [[unlikely]] return err;
+              p = elem_slice.next_pos;
+            }
+            if (p != body.size()) [[unlikely]] return "omnibuf: WireArray trailing bytes";
+            return nullptr;
+          }
           const size_t old_sz = field_ref.size();
           field_ref.resize(old_sz + hdr.count);
           Elem* out = field_ref.data() + old_sz;
@@ -1137,6 +1192,7 @@ template <WireOverride Override, WireOverride KeyOverride, typename ContainerT>
           return nullptr;
         }
       }
+      if (replace) field_ref.clear();
       field_ref.reserve(bounded_reserve_target(field_ref.capacity(), field_ref.size(), hdr.count));
       for (size_t i = 0; i < hdr.count; ++i) {
         if constexpr (RegisteredStruct<Elem>) {
@@ -1300,11 +1356,8 @@ template <WireOverride Override,
     const auto body_res = read_len_slice_fast(data, pos, 2);
     if (!body_res) [[unlikely]] return {0, body_res.err};
     mark_seen = true;
-    if (!already_seen) {
-      field_ref.clear();
-    }
-    const char* err =
-        decode_vector_body<Override, KeyOverride>(body_res.span(), field_ref, depth + 1, state);
+    const char* err = decode_vector_body<Override, KeyOverride>(
+        body_res.span(), field_ref, depth + 1, state, !already_seen);
     if (err != nullptr) [[unlikely]] return {0, err};
     return {body_res.next_pos, nullptr};
   } else if constexpr (IsAnyMapV<FieldT>) {
@@ -1622,11 +1675,12 @@ template <RegisteredStruct T>
 }
 
 template <RegisteredStruct T>
-[[nodiscard]] inline Result<std::vector<uint8_t>> marshal(const T& msg,
-                                                          MarshalOptions opts = {}) {
-  std::vector<uint8_t> dst;
+[[nodiscard]] inline Result<void> marshal_into(const T& msg,
+                                               std::vector<uint8_t>& dst,
+                                               MarshalOptions opts = {}) {
+  dst.clear();
   if (opts.self_describing) {
-    dst.reserve(512);
+    if (dst.capacity() < 512) dst.reserve(512);
     std::set<const void*> active;
     bool cyclic = false;
     auto meta = detail::build_struct_schema_meta<T>(1, active, &cyclic);
@@ -1646,13 +1700,22 @@ template <RegisteredStruct T>
     const char* err = detail::encode_struct_body<T, false>(w, msg, body_opts, 0);
     if (err != nullptr) [[unlikely]] return Error{err};
     w.finish();
-    return dst;
+    return Result<void>::success();
   }
   const size_t pad = (root_hint <= SIZE_MAX - 512u) ? (root_hint + 512u) : root_hint;
   FastWriter w(dst, pad);
   const char* err = detail::encode_struct_body<T, true>(w, msg, body_opts, 0);
   if (err != nullptr) [[unlikely]] return Error{err};
   w.finish();
+  return Result<void>::success();
+}
+
+template <RegisteredStruct T>
+[[nodiscard]] inline Result<std::vector<uint8_t>> marshal(const T& msg,
+                                                          MarshalOptions opts = {}) {
+  std::vector<uint8_t> dst;
+  auto res = marshal_into(msg, dst, opts);
+  if (!res) return Error{res.error()};
   return dst;
 }
 

@@ -728,12 +728,12 @@ OMNIBUF_TARGET_SSSE3 [[nodiscard]] OMNIBUF_NOINLINE inline bool is_valid_utf8_lo
 
 }  // namespace detail
 
-// Strict RFC 3629 UTF-8 validator with inline overlapping-word pure-ASCII fast paths
-// up to 32 bytes and out-of-line SIMD/Keiser-Lemire validation for longer or non-ASCII inputs.
+// Strict RFC 3629 UTF-8 validator with inline pure-ASCII fast paths up to 64 bytes
+// and out-of-line SIMD/Keiser-Lemire validation for longer or non-ASCII inputs.
 [[nodiscard]] inline bool is_valid_utf8(std::span<const uint8_t> b) noexcept {
   const uint8_t* p = b.data();
   const size_t n = b.size();
-  if (n <= 16) [[likely]] {
+  if (n <= 16) {
     if (n >= 8) {
       if (((read_u64_le(p) | read_u64_le(p + n - 8)) & 0x8080808080808080ULL) == 0) [[likely]] {
         return true;
@@ -750,7 +750,20 @@ OMNIBUF_TARGET_SSSE3 [[nodiscard]] OMNIBUF_NOINLINE inline bool is_valid_utf8_lo
     }
     return detail::is_valid_utf8_scalar(p, n);
   }
-  if (n <= 32) [[likely]] {
+  if (n <= 32) {
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_NEON)
+    const uint8x16_t v0 = vld1q_u8(p);
+    const uint8x16_t v1 = vld1q_u8(p + n - 16);
+    if (vmaxvq_u8(vorrq_u8(v0, v1)) < 0x80u) [[likely]] {
+      return true;
+    }
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
+    const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + n - 16));
+    if (_mm_movemask_epi8(_mm_or_si128(v0, v1)) == 0) [[likely]] {
+      return true;
+    }
+#else
     const uint64_t w0 = read_u64_le(p);
     const uint64_t w1 = read_u64_le(p + 8);
     const uint64_t w2 = read_u64_le(p + n - 16);
@@ -758,6 +771,36 @@ OMNIBUF_TARGET_SSSE3 [[nodiscard]] OMNIBUF_NOINLINE inline bool is_valid_utf8_lo
     if (((w0 | w1 | w2 | w3) & 0x8080808080808080ULL) == 0) [[likely]] {
       return true;
     }
+#endif
+    return detail::is_valid_utf8_long(p, n);
+  }
+  if (n <= 64) {
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_NEON)
+    const uint8x16_t v0 = vld1q_u8(p);
+    const uint8x16_t v1 = vld1q_u8(p + 16);
+    const uint8x16_t v2 = vld1q_u8(p + n - 32);
+    const uint8x16_t v3 = vld1q_u8(p + n - 16);
+    if (vmaxvq_u8(vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3))) < 0x80u) [[likely]] {
+      return true;
+    }
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
+    const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
+    const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + n - 32));
+    const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + n - 16));
+    if (_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3))) == 0)
+        [[likely]] {
+      return true;
+    }
+#else
+    const uint64_t a0 = read_u64_le(p) | read_u64_le(p + 8);
+    const uint64_t a1 = read_u64_le(p + 16) | read_u64_le(p + 24);
+    const uint64_t a2 = read_u64_le(p + n - 32) | read_u64_le(p + n - 24);
+    const uint64_t a3 = read_u64_le(p + n - 16) | read_u64_le(p + n - 8);
+    if (((a0 | a1 | a2 | a3) & 0x8080808080808080ULL) == 0) [[likely]] {
+      return true;
+    }
+#endif
   }
   return detail::is_valid_utf8_long(p, n);
 }
@@ -765,6 +808,158 @@ OMNIBUF_TARGET_SSSE3 [[nodiscard]] OMNIBUF_NOINLINE inline bool is_valid_utf8_lo
 [[nodiscard]] inline bool is_valid_utf8(std::string_view s) noexcept {
   return is_valid_utf8(std::span<const uint8_t>(
       reinterpret_cast<const uint8_t*>(s.data()), s.size()));
+}
+
+namespace detail {
+
+[[nodiscard]] OMNIBUF_NOINLINE inline uint8_t* write_utf8_len_bytes_slow(
+    uint8_t* OMNIBUF_RESTRICT dst,
+    const uint8_t* src,
+    size_t n) noexcept {
+  if (!is_valid_utf8(std::span<const uint8_t>(src, n))) [[unlikely]] {
+    return nullptr;
+  }
+  dst = write_varint_raw(dst, n);
+  if (n > 0) {
+    std::memcpy(dst, src, n);
+  }
+  return dst + n;
+}
+
+}  // namespace detail
+
+// Fused strict UTF-8 validation + Prefix-Varint length + inline SIMD/SWAR copy into a
+// pre-ensured output buffer (requires >= 9 + n writable bytes at dst).
+// Returns advanced cursor on success, or nullptr on invalid UTF-8.
+[[nodiscard]] inline uint8_t* write_utf8_len_bytes_raw(uint8_t* OMNIBUF_RESTRICT dst,
+                                                       const char* src_chars,
+                                                       size_t n) noexcept {
+  const auto* p = reinterpret_cast<const uint8_t*>(src_chars);
+  if (n <= 16) {
+    if (n >= 8) {
+      const uint64_t w0 = read_u64_le(p);
+      const uint64_t w1 = read_u64_le(p + n - 8);
+      if (((w0 | w1) & 0x8080808080808080ULL) == 0) [[likely]] {
+        *dst = static_cast<uint8_t>((n << 1) | 1u);
+        write_u64_le(dst + 1, w0);
+        write_u64_le(dst + 1 + n - 8, w1);
+        return dst + 1 + n;
+      }
+    } else if (n >= 4) {
+      const uint32_t w0 = read_u32_le(p);
+      const uint32_t w1 = read_u32_le(p + n - 4);
+      if (((w0 | w1) & 0x80808080U) == 0) [[likely]] {
+        *dst = static_cast<uint8_t>((n << 1) | 1u);
+        write_u32_le(dst + 1, w0);
+        write_u32_le(dst + 1 + n - 4, w1);
+        return dst + 1 + n;
+      }
+    } else {
+      if (n == 0) {
+        *dst = 1u;
+        return dst + 1;
+      }
+      const uint8_t b0 = p[0];
+      const uint8_t b1 = p[n >> 1];
+      const uint8_t b2 = p[n - 1];
+      if (((b0 | b1 | b2) & 0x80u) == 0) [[likely]] {
+        *dst = static_cast<uint8_t>((n << 1) | 1u);
+        dst[1] = b0;
+        dst[1 + (n >> 1)] = b1;
+        dst[n] = b2;
+        return dst + 1 + n;
+      }
+    }
+    return detail::write_utf8_len_bytes_slow(dst, p, n);
+  }
+  if (n <= 32) {
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_NEON)
+    const uint8x16_t v0 = vld1q_u8(p);
+    const uint8x16_t v1 = vld1q_u8(p + n - 16);
+    if (vmaxvq_u8(vorrq_u8(v0, v1)) < 0x80u) [[likely]] {
+      *dst = static_cast<uint8_t>((n << 1) | 1u);
+      vst1q_u8(dst + 1, v0);
+      vst1q_u8(dst + 1 + n - 16, v1);
+      return dst + 1 + n;
+    }
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
+    const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + n - 16));
+    if (_mm_movemask_epi8(_mm_or_si128(v0, v1)) == 0) [[likely]] {
+      *dst = static_cast<uint8_t>((n << 1) | 1u);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 1), v0);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 1 + n - 16), v1);
+      return dst + 1 + n;
+    }
+#else
+    const uint64_t w0 = read_u64_le(p);
+    const uint64_t w1 = read_u64_le(p + 8);
+    const uint64_t w2 = read_u64_le(p + n - 16);
+    const uint64_t w3 = read_u64_le(p + n - 8);
+    if (((w0 | w1 | w2 | w3) & 0x8080808080808080ULL) == 0) [[likely]] {
+      *dst = static_cast<uint8_t>((n << 1) | 1u);
+      write_u64_le(dst + 1, w0);
+      write_u64_le(dst + 9, w1);
+      write_u64_le(dst + 1 + n - 16, w2);
+      write_u64_le(dst + 1 + n - 8, w3);
+      return dst + 1 + n;
+    }
+#endif
+    return detail::write_utf8_len_bytes_slow(dst, p, n);
+  }
+  if (n <= 64) {
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_NEON)
+    const uint8x16_t v0 = vld1q_u8(p);
+    const uint8x16_t v1 = vld1q_u8(p + 16);
+    const uint8x16_t v2 = vld1q_u8(p + n - 32);
+    const uint8x16_t v3 = vld1q_u8(p + n - 16);
+    if (vmaxvq_u8(vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3))) < 0x80u) [[likely]] {
+      *dst = static_cast<uint8_t>((n << 1) | 1u);
+      vst1q_u8(dst + 1, v0);
+      vst1q_u8(dst + 17, v1);
+      vst1q_u8(dst + 1 + n - 32, v2);
+      vst1q_u8(dst + 1 + n - 16, v3);
+      return dst + 1 + n;
+    }
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
+    const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
+    const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + n - 32));
+    const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + n - 16));
+    if (_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3))) == 0)
+        [[likely]] {
+      *dst = static_cast<uint8_t>((n << 1) | 1u);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 1), v0);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 17), v1);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 1 + n - 32), v2);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 1 + n - 16), v3);
+      return dst + 1 + n;
+    }
+#else
+    const uint64_t w0 = read_u64_le(p);
+    const uint64_t w1 = read_u64_le(p + 8);
+    const uint64_t w2 = read_u64_le(p + 16);
+    const uint64_t w3 = read_u64_le(p + 24);
+    const uint64_t w4 = read_u64_le(p + n - 32);
+    const uint64_t w5 = read_u64_le(p + n - 24);
+    const uint64_t w6 = read_u64_le(p + n - 16);
+    const uint64_t w7 = read_u64_le(p + n - 8);
+    if ((((w0 | w1) | (w2 | w3)) | ((w4 | w5) | (w6 | w7))) & 0x8080808080808080ULL) {
+      return detail::write_utf8_len_bytes_slow(dst, p, n);
+    }
+    *dst = static_cast<uint8_t>((n << 1) | 1u);
+    write_u64_le(dst + 1, w0);
+    write_u64_le(dst + 9, w1);
+    write_u64_le(dst + 17, w2);
+    write_u64_le(dst + 25, w3);
+    write_u64_le(dst + 1 + n - 32, w4);
+    write_u64_le(dst + 1 + n - 24, w5);
+    write_u64_le(dst + 1 + n - 16, w6);
+    write_u64_le(dst + 1 + n - 8, w7);
+    return dst + 1 + n;
+#endif
+  }
+  return detail::write_utf8_len_bytes_slow(dst, p, n);
 }
 
 }  // namespace omnibuf

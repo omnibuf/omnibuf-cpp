@@ -272,13 +272,9 @@ template <typename StrT = std::string>
     p[2] = WireString;
     p = write_varint_raw(p + 3, items.size());
     for (const auto& s : items) {
-      if (!is_valid_utf8(s)) [[unlikely]] {
+      p = write_utf8_len_bytes_raw(p, s.data(), s.size());
+      if (p == nullptr) [[unlikely]] {
         return "omnibuf: invalid UTF-8 in WireString";
-      }
-      p = write_varint_raw(p, s.size());
-      if (!s.empty()) {
-        std::memcpy(p, s.data(), s.size());
-        p += s.size();
       }
     }
     w.set_raw_cur(p);

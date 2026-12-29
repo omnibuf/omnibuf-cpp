@@ -10,12 +10,15 @@
 
 #if defined(_MSC_VER)
 #define OMNIBUF_NOINLINE __declspec(noinline)
+#define OMNIBUF_ALWAYS_INLINE __forceinline
 #define OMNIBUF_RESTRICT __restrict
 #elif defined(__GNUC__) || defined(__clang__)
 #define OMNIBUF_NOINLINE [[gnu::noinline]]
+#define OMNIBUF_ALWAYS_INLINE [[gnu::always_inline]]
 #define OMNIBUF_RESTRICT __restrict__
 #else
 #define OMNIBUF_NOINLINE
+#define OMNIBUF_ALWAYS_INLINE
 #define OMNIBUF_RESTRICT
 #endif
 
@@ -220,12 +223,12 @@ struct VarintResult {
                                            uint64_t& out) noexcept {
   if (pos >= n) [[unlikely]] return false;
   const uint8_t b0 = base[pos];
-  if ((b0 & 1u) != 0) [[likely]] {
+  if ((b0 & 1u) != 0) {
     out = static_cast<uint64_t>(b0 >> 1);
     ++pos;
     return true;
   }
-  if ((b0 & 2u) != 0) [[likely]] {
+  if ((b0 & 2u) != 0) {
     if (n - pos < 2) [[unlikely]] return false;
     out = static_cast<uint64_t>(read_u16_le(base + pos) >> 2);
     pos += 2;
@@ -249,11 +252,11 @@ struct VarintResult {
 // Writes a Prefix-Varint directly into a pre-ensured buffer (requires >= 9 bytes capacity)
 // and returns the advanced cursor pointer.
 [[nodiscard]] inline uint8_t* write_varint_raw(uint8_t* dst, uint64_t v) noexcept {
-  if (v <= 127u) [[likely]] {
+  if (v <= 127u) {
     *dst = static_cast<uint8_t>((v << 1) | 1u);
     return dst + 1;
   }
-  if (v <= 16383u) [[likely]] {
+  if (v <= 16383u) {
     write_u16_le(dst, static_cast<uint16_t>((v << 2) | 2u));
     return dst + 2;
   }

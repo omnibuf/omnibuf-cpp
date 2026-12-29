@@ -50,10 +50,12 @@ struct MessageRecord {
   std::string cpp_qualified;     // e.g. ::omnibuf::test::EdgeShowcase::InnerPayload
   std::string cpp_local_path;    // relative to file namespace, e.g. EdgeShowcase::InnerPayload
   std::string struct_ident;      // e.g. InnerPayload
-  std::string opaque_qualified;  // e.g. ::omnibuf::test::OpaqueEdgeShowcase_InnerPayload
-  std::string opaque_ident;      // e.g. OpaqueEdgeShowcase_InnerPayload
-  std::string view_qualified;    // e.g. ::omnibuf::test::EdgeShowcase_InnerPayloadView
-  std::string view_ident;        // e.g. EdgeShowcase_InnerPayloadView
+  std::string opaque_qualified;   // e.g. ::omnibuf::test::OpaqueEdgeShowcase_InnerPayload
+  std::string opaque_ident;       // e.g. OpaqueEdgeShowcase_InnerPayload
+  std::string view_qualified;     // e.g. ::omnibuf::test::EdgeShowcase_InnerPayloadView
+  std::string view_ident;         // e.g. EdgeShowcase_InnerPayloadView
+  std::string borrowed_qualified; // e.g. ::omnibuf::test::EdgeShowcase_InnerPayloadBorrowed
+  std::string borrowed_ident;     // e.g. EdgeShowcase_InnerPayloadBorrowed
   const DescriptorProto* desc = nullptr;
   bool is_proto2 = false;
 };
@@ -421,6 +423,10 @@ void index_descriptor_tree(const std::string& source_file,
   const std::string view_ident = opaque_chain + "View";
   const std::string view_qual =
       cpp_ns_prefix.empty() ? ("::" + view_ident) : ("::" + cpp_ns_prefix + "::" + view_ident);
+  const std::string borrowed_ident = opaque_chain + "Borrowed";
+  const std::string borrowed_qual =
+      cpp_ns_prefix.empty() ? ("::" + borrowed_ident)
+                            : ("::" + cpp_ns_prefix + "::" + borrowed_ident);
 
   catalog.messages[full_proto] = MessageRecord{
       .full_proto_name = full_proto,
@@ -432,6 +438,8 @@ void index_descriptor_tree(const std::string& source_file,
       .opaque_ident = opaque_ident,
       .view_qualified = view_qual,
       .view_ident = view_ident,
+      .borrowed_qualified = borrowed_qual,
+      .borrowed_ident = borrowed_ident,
       .desc = &d,
       .is_proto2 = is_proto2,
   };
@@ -505,6 +513,16 @@ std::string resolve_cpp_view(std::string_view type_name, const TypeCatalog& cata
          sanitize_basic_ident(clean.substr(dot + 1)) + "View";
 }
 
+std::string resolve_cpp_borrowed(std::string_view type_name, const TypeCatalog& catalog) {
+  const std::string clean = trim_leading_dot(type_name);
+  auto it = catalog.messages.find(clean);
+  if (it != catalog.messages.end()) return it->second.borrowed_qualified;
+  const size_t dot = clean.rfind('.');
+  if (dot == std::string::npos) return "::" + sanitize_basic_ident(clean) + "Borrowed";
+  return "::" + proto_package_to_cpp_ns(clean.substr(0, dot)) + "::" +
+         sanitize_basic_ident(clean.substr(dot + 1)) + "Borrowed";
+}
+
 std::string resolve_cpp_enum(std::string_view type_name, const TypeCatalog& catalog) {
   const std::string clean = trim_leading_dot(type_name);
   auto it = catalog.enum_cpp_names.find(clean);
@@ -547,6 +565,32 @@ std::string scalar_cpp_type_for_kind(FieldType type,
     default:
       return "void";
   }
+}
+
+std::string borrowed_scalar_cpp_type_for_kind(FieldType type,
+                                              std::string_view type_name,
+                                              const TypeCatalog& catalog) {
+  switch (type) {
+    case FieldType::String:
+      return "std::string_view";
+    case FieldType::Bytes:
+      return "std::span<const uint8_t>";
+    case FieldType::Message:
+      return resolve_cpp_borrowed(type_name, catalog);
+    default:
+      return scalar_cpp_type_for_kind(type, type_name, catalog);
+  }
+}
+
+std::string borrowed_scalar_cpp_type(const FieldDescriptorProto& f, const TypeCatalog& catalog) {
+  return borrowed_scalar_cpp_type_for_kind(f.type, f.type_name, catalog);
+}
+
+std::string borrowed_map_cpp_type(const MapEntryInfo& info, const TypeCatalog& catalog) {
+  const std::string k_cpp = borrowed_scalar_cpp_type_for_kind(info.key_type, "", catalog);
+  const std::string v_cpp =
+      borrowed_scalar_cpp_type_for_kind(info.val_type, info.val_type_name, catalog);
+  return "std::map<" + k_cpp + ", " + v_cpp + ">";
 }
 
 std::string scalar_cpp_type(const FieldDescriptorProto& f, const TypeCatalog& catalog) {
@@ -1142,18 +1186,12 @@ void emit_flat_leaf_ptr_range(std::ostringstream& out,
       }
       case FieldType::String: {
         const uint64_t tag = (fnum << 4) | omnibuf::WireString;
-        out << ind << "if (!::omnibuf::is_valid_utf8(" << val_expr << ")) [[unlikely]] {\n";
-        out << ind << "  return \"omnibuf: invalid UTF-8 in WireString\";\n";
-        out << ind << "}\n";
         out << ind << p_var << " = ::omnibuf::write_const_varint_raw<" << tag << "ULL>(" << p_var
             << ");\n";
-        out << ind << p_var << " = ::omnibuf::write_varint_raw(" << p_var << ", (" << val_expr
-            << ").size());\n";
-        out << ind << "if (!(" << val_expr << ").empty()) {\n";
-        out << ind << "  std::memcpy(" << p_var << ", (" << val_expr << ").data(), (" << val_expr
-            << ").size());\n";
-        out << ind << "  " << p_var << " += (" << val_expr << ").size();\n";
-        out << ind << "}\n";
+        out << ind << p_var << " = ::omnibuf::write_utf8_len_bytes_raw(" << p_var << ", ("
+            << val_expr << ").data(), (" << val_expr << ").size());\n";
+        out << ind << "if (" << p_var
+            << " == nullptr) [[unlikely]] return \"omnibuf: invalid UTF-8 in WireString\";\n";
         break;
       }
       case FieldType::Bytes: {
@@ -1702,6 +1740,10 @@ void emit_struct_declaration_recursive(std::ostringstream& out,
   out << inner
       << "[[nodiscard]] size_t min_wire_size(int depth = 0) const noexcept;\n";
   out << inner
+      << "[[nodiscard]] size_t max_wire_size_small(int depth = 0) const noexcept;\n";
+  out << inner
+      << "[[nodiscard]] uint8_t* try_marshal_ptr_fast(uint8_t* p) const noexcept;\n";
+  out << inner
       << "[[nodiscard]] const char* try_marshal_omnibuf_fast(::omnibuf::FastWriter& w, int depth = 0, bool check_large = true) const;\n";
   out << inner
       << "[[nodiscard]] const char* try_marshal_omnibuf_submsg_fast(::omnibuf::FastWriter& w, int depth) const;\n";
@@ -2132,7 +2174,324 @@ void emit_struct_methods(std::ostringstream& out,
   out << "  }\n";
   out << "}\n\n";
 
+  // Small-message upper bound + single-pointer raw encoder (<= 1024B): avoids FastWriter,
+  // per-field ensure() checks, double string-array loops, and container backpatch indirection.
+  bool supports_ptr_fast = plan.real_oneofs.empty();
+  if (supports_ptr_fast) {
+    for (size_t i = 0; i < msg.fields.size(); ++i) {
+      const auto& f = msg.fields[i];
+      if (f.type == FieldType::Message) {
+        if (catalog.map_entries.contains(trim_leading_dot(f.type_name)) || plan.field_uses_box[i]) {
+          supports_ptr_fast = false;
+          break;
+        }
+      }
+    }
+  }
+
+  out << "inline size_t " << qname << "::max_wire_size_small(int depth) const noexcept {\n";
+  if (!supports_ptr_fast) {
+    out << "  (void)depth;\n";
+    out << "  return 2048u;\n";
+  } else {
+    out << "  if (depth + 2 > ::omnibuf::MAX_CONTAINER_DEPTH) [[unlikely]] return 2048u;\n";
+    size_t const_fixed = 0;
+    for (size_t i = 0; i < msg.fields.size(); ++i) {
+      const auto& f = msg.fields[i];
+      if (f.label != FieldLabel::Repeated && f.type != FieldType::Message) {
+        const_fixed += field_max_fixed_wire_bytes(f);
+      }
+    }
+    out << "  size_t sz = " << const_fixed << "u;\n";
+    for (size_t i = 0; i < msg.fields.size(); ++i) {
+      const auto& f = msg.fields[i];
+      const std::string ident = "this->" + plan.field_idents[i];
+      const bool is_repeated = (f.label == FieldLabel::Repeated);
+      const bool is_opt_scalar = is_explicit_optional_scalar(f, rec.is_proto2);
+      const uint64_t fnum = f.number;
+      if (f.type == FieldType::Message) {
+        const size_t tag_sz = omnibuf::varint_size((fnum << 4) | omnibuf::WireSubMsg);
+        if (is_repeated) {
+          const size_t arr_tag_sz = omnibuf::varint_size((fnum << 4) | omnibuf::WireArray);
+          out << "  if (" << ident << ".size() > 64u) [[unlikely]] return 2048u;\n";
+          out << "  sz += " << (arr_tag_sz + 5u) << "u;\n";
+          out << "  for (const auto& elem : " << ident << ") {\n";
+          out << "    const size_t es = elem.max_wire_size_small(depth + 2);\n";
+          out << "    if (es > 1024u) [[unlikely]] return 2048u;\n";
+          out << "    sz += 2u + es;\n";
+          out << "  }\n";
+        } else {
+          out << "  if (" << ident << ".has_value()) {\n";
+          out << "    const size_t ss = " << ident << "->max_wire_size_small(depth + 1);\n";
+          out << "    if (ss > 1024u) [[unlikely]] return 2048u;\n";
+          out << "    sz += " << (tag_sz + 2u) << "u + ss;\n";
+          out << "  }\n";
+        }
+      } else if (is_repeated) {
+        const size_t arr_tag_sz = omnibuf::varint_size((fnum << 4) | omnibuf::WireArray);
+        out << "  if (" << ident << ".size() > 64u) [[unlikely]] return 2048u;\n";
+        if (f.type == FieldType::String || f.type == FieldType::Bytes) {
+          out << "  sz += " << (arr_tag_sz + 5u) << "u;\n";
+          out << "  for (const auto& elem : " << ident << ") {\n";
+          out << "    if (elem.size() > 1024u) [[unlikely]] return 2048u;\n";
+          out << "    sz += 2u + elem.size();\n";
+          out << "  }\n";
+        } else {
+          size_t elem_max = 9u;
+          if (f.type == FieldType::Bool) elem_max = 1u;
+          else if (f.type == FieldType::Fixed32 || f.type == FieldType::Sfixed32 ||
+                   f.type == FieldType::Float) elem_max = 4u;
+          else if (f.type == FieldType::Fixed64 || f.type == FieldType::Sfixed64 ||
+                   f.type == FieldType::Double) elem_max = 8u;
+          out << "  sz += " << (arr_tag_sz + 5u) << "u + " << ident << ".size() * " << elem_max
+              << "u;\n";
+        }
+      } else if (f.type == FieldType::String || f.type == FieldType::Bytes) {
+        if (is_opt_scalar) {
+          out << "  if (" << ident << ".has_value()) {\n";
+          out << "    if (" << ident << "->size() > 1024u) [[unlikely]] return 2048u;\n";
+          out << "    sz += " << ident << "->size();\n";
+          out << "  }\n";
+        } else {
+          out << "  if (" << ident << ".size() > 1024u) [[unlikely]] return 2048u;\n";
+          out << "  sz += " << ident << ".size();\n";
+        }
+      }
+    }
+    out << "  return sz;\n";
+  }
+  out << "}\n\n";
+
+  out << (is_leaf ? "OMNIBUF_ALWAYS_INLINE inline uint8_t* " : "inline uint8_t* ") << qname
+      << "::try_marshal_ptr_fast(uint8_t* OMNIBUF_RESTRICT p) const noexcept {\n";
+  if (supports_ptr_fast) {
+    for (size_t i = 0; i < msg.fields.size(); ++i) {
+      const auto& f = msg.fields[i];
+      const std::string ident = "this->" + plan.field_idents[i];
+      const uint64_t fnum = f.number;
+      const bool is_repeated = (f.label == FieldLabel::Repeated);
+      const bool is_opt = is_explicit_optional_scalar(f, rec.is_proto2);
+      if (f.type == FieldType::Message) {
+        if (is_repeated) {
+          const uint64_t arr_tag = (fnum << 4) | omnibuf::WireArray;
+          out << "  {\n";
+          out << "    p = ::omnibuf::write_const_varint_raw<" << arr_tag << "ULL>(p);\n";
+          out << "    uint8_t* const arr_start = p;\n";
+          out << "    p += 2;\n";
+          out << "    *p++ = ::omnibuf::WireSubMsg;\n";
+          out << "    p = ::omnibuf::write_varint_raw(p, " << ident << ".size());\n";
+          out << "    for (const auto& elem : " << ident << ") {\n";
+          out << "      uint8_t* const elem_start = p;\n";
+          out << "      p = elem.try_marshal_ptr_fast(p + 2);\n";
+          out << "      if (p == nullptr) [[unlikely]] return nullptr;\n";
+          out << "      const size_t elen = static_cast<size_t>(p - (elem_start + 2));\n";
+          out << "      ::omnibuf::write_u16_le(elem_start, static_cast<uint16_t>((elen << 2) | 2u));\n";
+          out << "    }\n";
+          out << "    const size_t alen = static_cast<size_t>(p - (arr_start + 2));\n";
+          out << "    ::omnibuf::write_u16_le(arr_start, static_cast<uint16_t>((alen << 2) | 2u));\n";
+          out << "  }\n";
+        } else {
+          const uint64_t sub_tag = (fnum << 4) | omnibuf::WireSubMsg;
+          out << "  if (" << ident << ".has_value()) {\n";
+          out << "    p = ::omnibuf::write_const_varint_raw<" << sub_tag << "ULL>(p);\n";
+          out << "    uint8_t* const sub_start = p;\n";
+          out << "    p = " << ident << "->try_marshal_ptr_fast(p + 2);\n";
+          out << "    if (p == nullptr) [[unlikely]] return nullptr;\n";
+          out << "    const size_t slen = static_cast<size_t>(p - (sub_start + 2));\n";
+          out << "    ::omnibuf::write_u16_le(sub_start, static_cast<uint16_t>((slen << 2) | 2u));\n";
+          out << "  }\n";
+        }
+        continue;
+      }
+      if (is_repeated) {
+        const uint64_t arr_tag = (fnum << 4) | omnibuf::WireArray;
+        const uint8_t elem_wt = scalar_wire_const(f.type);
+        out << "  {\n";
+        out << "    p = ::omnibuf::write_const_varint_raw<" << arr_tag << "ULL>(p);\n";
+        out << "    uint8_t* const arr_start = p;\n";
+        out << "    p += 2;\n";
+        out << "    *p++ = " << static_cast<unsigned>(elem_wt) << "u;\n";
+        out << "    p = ::omnibuf::write_varint_raw(p, " << ident << ".size());\n";
+        switch (f.type) {
+          case FieldType::String:
+            out << "    for (const auto& s : " << ident << ") {\n";
+            out << "      p = ::omnibuf::write_utf8_len_bytes_raw(p, s.data(), s.size());\n";
+            out << "      if (p == nullptr) [[unlikely]] return nullptr;\n";
+            out << "    }\n";
+            break;
+          case FieldType::Bytes:
+            out << "    for (const auto& b : " << ident << ") {\n";
+            out << "      const uint8_t* const bdata = b.data();\n";
+            out << "      const size_t blen = b.size();\n";
+            out << "      p = ::omnibuf::write_varint_raw(p, blen);\n";
+            out << "      if (blen > 0) { std::memcpy(p, bdata, blen); p += blen; }\n";
+            out << "    }\n";
+            break;
+          case FieldType::Bool:
+            out << "    for (bool v : " << ident << ") *p++ = v ? uint8_t{1} : uint8_t{0};\n";
+            break;
+          case FieldType::Uint32:
+          case FieldType::Uint64:
+            out << "    for (const auto v : " << ident << ") p = ::omnibuf::write_varint_raw(p, static_cast<uint64_t>(v));\n";
+            break;
+          case FieldType::Int32:
+          case FieldType::Sint32:
+          case FieldType::Int64:
+          case FieldType::Sint64:
+            out << "    for (const auto v : " << ident << ") p = ::omnibuf::write_varint_raw(p, ::omnibuf::encode_zigzag(static_cast<int64_t>(v)));\n";
+            break;
+          case FieldType::Enum:
+            out << "    for (const auto v : " << ident << ") p = ::omnibuf::write_varint_raw(p, ::omnibuf::encode_zigzag(static_cast<int64_t>(static_cast<int32_t>(v))));\n";
+            break;
+          case FieldType::Fixed32:
+          case FieldType::Sfixed32:
+          case FieldType::Float:
+            out << "    if constexpr (std::endian::native == std::endian::little) {\n";
+            out << "      if (!" << ident << ".empty()) { std::memcpy(p, " << ident << ".data(), "
+                << ident << ".size() * 4); p += " << ident << ".size() * 4; }\n";
+            out << "    } else {\n";
+            out << "      for (const auto v : " << ident << ") {\n";
+            if (f.type == FieldType::Float) {
+              out << "        ::omnibuf::write_u32_le(p, ::omnibuf::float32_to_bits(v)); p += 4;\n";
+            } else {
+              out << "        ::omnibuf::write_u32_le(p, static_cast<uint32_t>(v)); p += 4;\n";
+            }
+            out << "      }\n";
+            out << "    }\n";
+            break;
+          case FieldType::Fixed64:
+          case FieldType::Sfixed64:
+          case FieldType::Double:
+            out << "    if constexpr (std::endian::native == std::endian::little) {\n";
+            out << "      if (!" << ident << ".empty()) { std::memcpy(p, " << ident << ".data(), "
+                << ident << ".size() * 8); p += " << ident << ".size() * 8; }\n";
+            out << "    } else {\n";
+            out << "      for (const auto v : " << ident << ") {\n";
+            if (f.type == FieldType::Double) {
+              out << "        ::omnibuf::write_u64_le(p, ::omnibuf::float64_to_bits(v)); p += 8;\n";
+            } else {
+              out << "        ::omnibuf::write_u64_le(p, static_cast<uint64_t>(v)); p += 8;\n";
+            }
+            out << "      }\n";
+            out << "    }\n";
+            break;
+          default:
+            break;
+        }
+        out << "    const size_t alen = static_cast<size_t>(p - (arr_start + 2));\n";
+        out << "    ::omnibuf::write_u16_le(arr_start, static_cast<uint16_t>((alen << 2) | 2u));\n";
+        out << "  }\n";
+        continue;
+      }
+      const std::string val_expr = is_opt ? ("(*" + ident + ")") : ident;
+      const std::string ind = is_opt ? "    " : "  ";
+      if (is_opt) out << "  if (" << ident << ".has_value()) {\n";
+      switch (f.type) {
+        case FieldType::Uint32:
+        case FieldType::Uint64: {
+          const uint64_t tag = (fnum << 4) | omnibuf::WireUint;
+          out << ind << "p = ::omnibuf::write_const_varint_raw<" << tag << "ULL>(p);\n";
+          out << ind << "p = ::omnibuf::write_varint_raw(p, static_cast<uint64_t>(" << val_expr
+              << "));\n";
+          break;
+        }
+        case FieldType::Int32:
+        case FieldType::Sint32:
+        case FieldType::Int64:
+        case FieldType::Sint64: {
+          const uint64_t tag = (fnum << 4) | omnibuf::WireSint;
+          out << ind << "p = ::omnibuf::write_const_varint_raw<" << tag << "ULL>(p);\n";
+          out << ind << "p = ::omnibuf::write_varint_raw(p, ::omnibuf::encode_zigzag(static_cast<int64_t>("
+              << val_expr << ")));\n";
+          break;
+        }
+        case FieldType::Enum: {
+          const uint64_t tag = (fnum << 4) | omnibuf::WireSint;
+          out << ind << "p = ::omnibuf::write_const_varint_raw<" << tag << "ULL>(p);\n";
+          out << ind << "p = ::omnibuf::write_varint_raw(p, ::omnibuf::encode_zigzag(static_cast<int64_t>(static_cast<int32_t>("
+              << val_expr << "))));\n";
+          break;
+        }
+        case FieldType::Bool: {
+          const uint64_t tag_false = (fnum << 4) | omnibuf::WireBoolFalse;
+          const uint64_t tag_true = (fnum << 4) | omnibuf::WireBoolTrue;
+          if (omnibuf::varint_size(tag_true) == 1) {
+            out << ind << "*p++ = static_cast<uint8_t>(((" << val_expr << " ? " << tag_true
+                << "u : " << tag_false << "u) << 1) | 1u);\n";
+          } else {
+            out << ind << "p = " << val_expr << " ? ::omnibuf::write_const_varint_raw<" << tag_true
+                << "ULL>(p) : ::omnibuf::write_const_varint_raw<" << tag_false << "ULL>(p);\n";
+          }
+          break;
+        }
+        case FieldType::Fixed32:
+        case FieldType::Sfixed32:
+        case FieldType::Float: {
+          const uint64_t tag = (fnum << 4) | scalar_wire_const(f.type);
+          out << ind << "p = ::omnibuf::write_const_varint_raw<" << tag << "ULL>(p);\n";
+          if (f.type == FieldType::Float) {
+            out << ind << "::omnibuf::write_u32_le(p, ::omnibuf::float32_to_bits(" << val_expr
+                << "));\n";
+          } else {
+            out << ind << "::omnibuf::write_u32_le(p, static_cast<uint32_t>(" << val_expr << "));\n";
+          }
+          out << ind << "p += 4;\n";
+          break;
+        }
+        case FieldType::Fixed64:
+        case FieldType::Sfixed64:
+        case FieldType::Double: {
+          const uint64_t tag = (fnum << 4) | scalar_wire_const(f.type);
+          out << ind << "p = ::omnibuf::write_const_varint_raw<" << tag << "ULL>(p);\n";
+          if (f.type == FieldType::Double) {
+            out << ind << "::omnibuf::write_u64_le(p, ::omnibuf::float64_to_bits(" << val_expr
+                << "));\n";
+          } else {
+            out << ind << "::omnibuf::write_u64_le(p, static_cast<uint64_t>(" << val_expr << "));\n";
+          }
+          out << ind << "p += 8;\n";
+          break;
+        }
+        case FieldType::String: {
+          const uint64_t tag = (fnum << 4) | omnibuf::WireString;
+          out << ind << "p = ::omnibuf::write_const_varint_raw<" << tag << "ULL>(p);\n";
+          out << ind << "p = ::omnibuf::write_utf8_len_bytes_raw(p, (" << val_expr << ").data(), ("
+              << val_expr << ").size());\n";
+          out << ind << "if (p == nullptr) [[unlikely]] return nullptr;\n";
+          break;
+        }
+        case FieldType::Bytes: {
+          const uint64_t tag = (fnum << 4) | omnibuf::WireBytes;
+          out << ind << "{\n";
+          out << ind << "  const uint8_t* const bdata = (" << val_expr << ").data();\n";
+          out << ind << "  const size_t blen = (" << val_expr << ").size();\n";
+          out << ind << "  p = ::omnibuf::write_const_varint_raw<" << tag << "ULL>(p);\n";
+          out << ind << "  p = ::omnibuf::write_varint_raw(p, blen);\n";
+          out << ind << "  if (blen > 0) { std::memcpy(p, bdata, blen); p += blen; }\n";
+          out << ind << "}\n";
+          break;
+        }
+        default:
+          break;
+      }
+      if (is_opt) out << "  }\n";
+    }
+  }
+  out << "  return p;\n";
+  out << "}\n\n";
+
   out << "inline void " << qname << "::marshal_omnibuf_append(std::vector<uint8_t>& dst) const {\n";
+  if (supports_ptr_fast) {
+    out << "  if (max_wire_size_small(0) <= 1024u) [[likely]] {\n";
+    out << "    uint8_t buf[1024];\n";
+    out << "    uint8_t* p = try_marshal_ptr_fast(buf);\n";
+    out << "    if (p == nullptr) [[unlikely]] {\n";
+    out << "      throw std::invalid_argument(\"omnibuf: invalid UTF-8 in WireString\");\n";
+    out << "    }\n";
+    out << "    dst.insert(dst.end(), buf, p);\n";
+    out << "    return;\n";
+    out << "  }\n";
+  }
   out << "  const size_t root_hint = min_wire_size(0);\n";
   out << "  if (root_hint <= 14000u) [[likely]] {\n";
   out << "    ::omnibuf::FastWriter w(dst, 0u);\n";
@@ -2373,25 +2732,48 @@ void emit_struct_methods(std::ostringstream& out,
         out << "        if (!state.charge_elements(hdr.count)) [[unlikely]] {\n";
         out << "          return \"omnibuf: max decoded elements exceeded\";\n";
         out << "        }\n";
+        out << "        bool replace_sub = false;\n";
         out << "        if constexpr (ClearUnseen) {\n";
         out << "          if ((seen_words[" << word_idx << "] & " << bit_mask << "ULL) == 0) {\n";
-        out << "            " << ident << ".clear();\n";
+        out << "            replace_sub = true;\n";
         out << "          }\n";
         out << "          seen_words[" << word_idx << "] |= " << bit_mask << "ULL;\n";
         out << "        }\n";
         out << "        size_t p = hdr.pos;\n";
         out << "        if (hdr.count <= 64u) [[likely]] {\n";
-        out << "          const size_t old_sz = " << ident << ".size();\n";
-        out << "          " << ident << ".resize(old_sz + hdr.count);\n";
-        out << "          auto* out_elems = " << ident << ".data() + old_sz;\n";
-        out << "          for (size_t i = 0; i < hdr.count; ++i) {\n";
-        out << "            const auto es = ::omnibuf::read_len_slice_fast(body, p, 0);\n";
-        out << "            if (!es) [[unlikely]] return es.err;\n";
-        out << "            const char* dr = out_elems[i].template decode_omnibuf_impl<false>(es.span(), depth + 2, false, state);\n";
-        out << "            if (dr != nullptr) [[unlikely]] return dr;\n";
-        out << "            p = es.next_pos;\n";
+        out << "          if (replace_sub) {\n";
+        out << "            const size_t existing_sz = " << ident << ".size();\n";
+        out << "            const size_t reuse_n = std::min(existing_sz, hdr.count);\n";
+        out << "            if (hdr.count != existing_sz) " << ident << ".resize(hdr.count);\n";
+        out << "            auto* out_elems = " << ident << ".data();\n";
+        out << "            for (size_t i = 0; i < reuse_n; ++i) {\n";
+        out << "              const auto es = ::omnibuf::read_len_slice_fast(body, p, 0);\n";
+        out << "              if (!es) [[unlikely]] return es.err;\n";
+        out << "              const char* dr = out_elems[i].decode_omnibuf_raw(es.span(), depth + 2, false, false, state);\n";
+        out << "              if (dr != nullptr) [[unlikely]] return dr;\n";
+        out << "              p = es.next_pos;\n";
+        out << "            }\n";
+        out << "            for (size_t i = reuse_n; i < hdr.count; ++i) {\n";
+        out << "              const auto es = ::omnibuf::read_len_slice_fast(body, p, 0);\n";
+        out << "              if (!es) [[unlikely]] return es.err;\n";
+        out << "              const char* dr = out_elems[i].template decode_omnibuf_impl<false>(es.span(), depth + 2, false, state);\n";
+        out << "              if (dr != nullptr) [[unlikely]] return dr;\n";
+        out << "              p = es.next_pos;\n";
+        out << "            }\n";
+        out << "          } else {\n";
+        out << "            const size_t old_sz = " << ident << ".size();\n";
+        out << "            " << ident << ".resize(old_sz + hdr.count);\n";
+        out << "            auto* out_elems = " << ident << ".data() + old_sz;\n";
+        out << "            for (size_t i = 0; i < hdr.count; ++i) {\n";
+        out << "              const auto es = ::omnibuf::read_len_slice_fast(body, p, 0);\n";
+        out << "              if (!es) [[unlikely]] return es.err;\n";
+        out << "              const char* dr = out_elems[i].template decode_omnibuf_impl<false>(es.span(), depth + 2, false, state);\n";
+        out << "              if (dr != nullptr) [[unlikely]] return dr;\n";
+        out << "              p = es.next_pos;\n";
+        out << "            }\n";
         out << "          }\n";
         out << "        } else {\n";
+        out << "          if (replace_sub) " << ident << ".clear();\n";
         out << "          " << ident << ".reserve(::omnibuf::bounded_reserve_target(" << ident
             << ".capacity(), " << ident << ".size(), hdr.count));\n";
         out << "          for (size_t i = 0; i < hdr.count; ++i) {\n";
@@ -2444,20 +2826,33 @@ void emit_struct_methods(std::ostringstream& out,
       out << "        }\n";
       out << "        const auto ar = ::omnibuf::read_len_slice_fast(data, pos, 2);\n";
       out << "        if (!ar) [[unlikely]] return ar.err;\n";
-      out << "        if constexpr (ClearUnseen) {\n";
-      out << "          if ((seen_words[" << word_idx << "] & " << bit_mask << "ULL) == 0) {\n";
-      out << "            " << ident << ".clear();\n";
-      out << "          }\n";
-      out << "          seen_words[" << word_idx << "] |= " << bit_mask << "ULL;\n";
-      out << "        }\n";
+      const bool reuse_elems = (f.type == FieldType::String || f.type == FieldType::Bytes);
+      if (reuse_elems) {
+        out << "        bool replace_arr = false;\n";
+        out << "        if constexpr (ClearUnseen) {\n";
+        out << "          if ((seen_words[" << word_idx << "] & " << bit_mask << "ULL) == 0) {\n";
+        out << "            replace_arr = true;\n";
+        out << "          }\n";
+        out << "          seen_words[" << word_idx << "] |= " << bit_mask << "ULL;\n";
+        out << "        }\n";
+      } else {
+        out << "        if constexpr (ClearUnseen) {\n";
+        out << "          if ((seen_words[" << word_idx << "] & " << bit_mask << "ULL) == 0) {\n";
+        out << "            " << ident << ".clear();\n";
+        out << "          }\n";
+        out << "          seen_words[" << word_idx << "] |= " << bit_mask << "ULL;\n";
+        out << "        }\n";
+      }
       switch (f.type) {
         case FieldType::String:
-          out << "        if (!::omnibuf::append_string_arr_body(" << ident
-              << ", ar.span(), &state)) [[unlikely]] return \"omnibuf: invalid string array\";\n";
+          out << "        if (!(replace_arr ? ::omnibuf::assign_string_arr_body(" << ident
+              << ", ar.span(), &state) : ::omnibuf::append_string_arr_body(" << ident
+              << ", ar.span(), &state))) [[unlikely]] return \"omnibuf: invalid string array\";\n";
           break;
         case FieldType::Bytes:
-          out << "        if (!::omnibuf::append_bytes_arr_body(" << ident
-              << ", ar.span(), &state)) [[unlikely]] return \"omnibuf: invalid bytes array\";\n";
+          out << "        if (!(replace_arr ? ::omnibuf::assign_bytes_arr_body(" << ident
+              << ", ar.span(), &state) : ::omnibuf::append_bytes_arr_body(" << ident
+              << ", ar.span(), &state))) [[unlikely]] return \"omnibuf: invalid bytes array\";\n";
           break;
         case FieldType::Bool:
           out << "        if (!::omnibuf::append_bool_arr_body(" << ident
@@ -2759,7 +3154,10 @@ void emit_opaque_class(std::ostringstream& cls_out,
   cls_out << "    return *this;\n";
   cls_out << "  }\n";
   cls_out << "  " << cls << "(" << cls << "&&) noexcept = default;\n";
-  cls_out << "  " << cls << "& operator=(" << cls << "&&) noexcept = default;\n\n";
+  cls_out << "  " << cls << "& operator=(" << cls << "&&) noexcept = default;\n";
+  cls_out << "  ~" << cls << "() noexcept {\n";
+  cls_out << "    if (dirty_heap_) [[unlikely]] destroy_dirty_heap_();\n";
+  cls_out << "  }\n\n";
 
   cls_out << "  void unmarshal(std::span<const uint8_t> raw) noexcept {\n";
   cls_out << "    backing_.reset();\n";
@@ -2982,15 +3380,18 @@ void emit_opaque_class(std::ostringstream& cls_out,
                         << fnum << "u, std::move(r.merged));\n";
         out_of_line_out << "  return " << sub_opaque << "(*sp, sp, arena_);\n";
       } else {
-        out_of_line_out << "  const auto first = ::omnibuf::next_container_field(pkt, 0, " << fnum
+        out_of_line_out << "  const auto first = ::omnibuf::next_container_field_fast(pkt, 0, " << fnum
                         << "u, ::omnibuf::WireSubMsg, 0);\n";
         out_of_line_out << "  if (!first.valid || !first.matched) return " << sub_opaque << "{};\n";
         out_of_line_out
-            << "  const auto second = ::omnibuf::next_container_field(pkt, first.next_pos, " << fnum
+            << "  const auto second = ::omnibuf::next_container_field_fast(pkt, first.next_pos, " << fnum
             << "u, ::omnibuf::WireSubMsg, 0);\n";
         out_of_line_out << "  if (!second.valid) return " << sub_opaque << "{};\n";
-        out_of_line_out << "  if (!second.matched) return " << sub_opaque
-                        << "(first.body, backing_, arena_);\n";
+        out_of_line_out << "  if (!second.matched) {\n";
+        out_of_line_out << "    if (!backing_ && !arena_) [[likely]] return " << sub_opaque
+                        << "(first.body);\n";
+        out_of_line_out << "    return " << sub_opaque << "(first.body, backing_, arena_);\n";
+        out_of_line_out << "  }\n";
         out_of_line_out << "  if (arena_) {\n";
         out_of_line_out << "    if (const auto* cached = arena_->find(pkt.data(), pkt.size(), "
                         << fnum << "u)) {\n";
@@ -3359,9 +3760,7 @@ void emit_opaque_class(std::ostringstream& cls_out,
         cls_out << "      return " << heap_ref << ".has_value() ? std::string_view(*" << heap_ref
                 << ") : " << def_view_fn << "();\n";
         cls_out << "    }\n";
-        cls_out << "    const uint8_t ds = ensure_dir_();\n";
-        cls_out << "    if (ds == 3u) return " << def_view_fn << "();\n";
-        cls_out << "    if (ds == 2u) {\n";
+        cls_out << "    if (dir_state_ == 2u) {\n";
         cls_out << "      if (!dir_has_(" << idx << "u)) return " << def_view_fn << "();\n";
         cls_out << "      const auto sr = ::omnibuf::read_str_slice_fast(raw(), dir_offsets_["
                 << idx << "u]);\n";
@@ -3403,9 +3802,7 @@ void emit_opaque_class(std::ostringstream& cls_out,
         cls_out << "      return " << heap_ref << ".has_value() ? std::span<const uint8_t>(*"
                 << heap_ref << ") : " << def_view_fn << "();\n";
         cls_out << "    }\n";
-        cls_out << "    const uint8_t ds = ensure_dir_();\n";
-        cls_out << "    if (ds == 3u) return " << def_view_fn << "();\n";
-        cls_out << "    if (ds == 2u) {\n";
+        cls_out << "    if (dir_state_ == 2u) {\n";
         cls_out << "      if (!dir_has_(" << idx << "u)) return " << def_view_fn << "();\n";
         cls_out << "      const auto br = ::omnibuf::read_len_slice_fast(raw(), dir_offsets_["
                 << idx << "u], 0);\n";
@@ -3455,9 +3852,7 @@ void emit_opaque_class(std::ostringstream& cls_out,
       }
       cls_out << "      return " << heap_ref << ";\n";
       cls_out << "    }\n";
-      cls_out << "    const uint8_t ds = ensure_dir_();\n";
-      cls_out << "    if (ds == 3u) return " << def_view_fn << "();\n";
-      cls_out << "    if (ds == 2u) {\n";
+      cls_out << "    if (dir_state_ == 2u) {\n";
       cls_out << "      if (!dir_has_(" << idx << "u)) return " << def_view_fn << "();\n";
       cls_out << "      const auto sr = ::omnibuf::read_str_slice_fast(raw(), dir_offsets_[" << idx
               << "u]);\n";
@@ -3529,9 +3924,7 @@ void emit_opaque_class(std::ostringstream& cls_out,
       }
       cls_out << "      return " << heap_ref << ";\n";
       cls_out << "    }\n";
-      cls_out << "    const uint8_t ds = ensure_dir_();\n";
-      cls_out << "    if (ds == 3u) return " << def_view_fn << "();\n";
-      cls_out << "    if (ds == 2u) {\n";
+      cls_out << "    if (dir_state_ == 2u) {\n";
       cls_out << "      if (!dir_has_(" << idx << "u)) return " << def_view_fn << "();\n";
       cls_out << "      const auto br = ::omnibuf::read_len_slice_fast(raw(), dir_offsets_[" << idx
               << "u], 0);\n";
@@ -3593,9 +3986,7 @@ void emit_opaque_class(std::ostringstream& cls_out,
     }
     cls_out << "      return " << scalar_ref << ";\n";
     cls_out << "    }\n";
-    cls_out << "    const uint8_t ds = ensure_dir_();\n";
-    cls_out << "    if (ds == 3u) return " << def_fn << "();\n";
-    cls_out << "    if (ds == 2u) {\n";
+    cls_out << "    if (dir_state_ == 2u) {\n";
     cls_out << "      if (!dir_has_(" << idx << "u)) return " << def_fn << "();\n";
     emit_dir_decode_scalar(cls_out, "      ", false);
     cls_out << "    }\n";
@@ -3742,7 +4133,17 @@ void emit_opaque_class(std::ostringstream& cls_out,
   cls_out << "  void marshal_into(std::vector<uint8_t>& dst) const {\n";
   cls_out << "    detach_if_aliased_(dst);\n";
   cls_out << "    dst.clear();\n";
-  cls_out << "    marshal_append_into(dst);\n";
+  cls_out << "    if (!any_dirty_()) {\n";
+  cls_out << "      ::omnibuf::copy_packet_append(dst, raw());\n";
+  cls_out << "      return;\n";
+  cls_out << "    }\n";
+  cls_out << "    auto res = ::omnibuf::detail::splice_fields_ordinal_into_impl<false>(\n";
+  cls_out << "        dst, raw(), std::span<const uint64_t>(dirty_), " << num_fields
+          << "u, &field_num_to_ordinal_,\n";
+  cls_out << "        [this](std::vector<uint8_t>& b, size_t ord) -> const char* {\n";
+  cls_out << "          return this->append_dirty_field_ord_(b, ord);\n";
+  cls_out << "        });\n";
+  cls_out << "    if (!res) throw std::invalid_argument(res.error());\n";
   cls_out << "  }\n\n";
 
   cls_out << "  [[nodiscard]] ::omnibuf::Result<std::vector<uint8_t>> try_marshal() const {\n";
@@ -3802,7 +4203,7 @@ void emit_opaque_class(std::ostringstream& cls_out,
   out_of_line_out << "inline const char* " << cls
                   << "::append_dirty_field_ord_(std::vector<uint8_t>& b, size_t ord) const {\n";
   out_of_line_out << "  (void)this;\n";
-  out_of_line_out << "  ::omnibuf::FastWriter w(b, 128);\n";
+  out_of_line_out << "  (void)b;\n";
   out_of_line_out << "  switch (ord) {\n";
   for (size_t idx = 0; idx < msg.fields.size(); ++idx) {
     const auto& f = msg.fields[idx];
@@ -3818,19 +4219,103 @@ void emit_opaque_class(std::ostringstream& cls_out,
                     std::to_string(f.number) + "u";
     }
     out_of_line_out << "    case " << idx << "u: {\n";
-    if (use_heap) {
-      out_of_line_out << "      if (!dirty_heap_) break;\n";
+    if (!use_heap) {
+      // Zero-FastWriter stack path for scalar dirty fields (avoids 1 KiB FastWriter frame).
+      const uint64_t fnum = f.number;
+      const std::string ind = oneof_guard.empty() ? "      " : "        ";
+      if (!oneof_guard.empty()) {
+        out_of_line_out << "      if (" << oneof_guard << ") {\n";
+      }
+      out_of_line_out << ind << "uint8_t tmp[24];\n";
+      out_of_line_out << ind << "uint8_t* p = tmp;\n";
+      switch (f.type) {
+        case FieldType::Uint32:
+        case FieldType::Uint64: {
+          const uint64_t tag = (fnum << 4) | omnibuf::WireUint;
+          out_of_line_out << ind << "p = ::omnibuf::write_const_varint_raw<" << tag << "ULL>(p);\n";
+          out_of_line_out << ind << "p = ::omnibuf::write_varint_raw(p, static_cast<uint64_t>("
+                          << member_expr << "));\n";
+          break;
+        }
+        case FieldType::Int32:
+        case FieldType::Sint32:
+        case FieldType::Int64:
+        case FieldType::Sint64: {
+          const uint64_t tag = (fnum << 4) | omnibuf::WireSint;
+          out_of_line_out << ind << "p = ::omnibuf::write_const_varint_raw<" << tag << "ULL>(p);\n";
+          out_of_line_out << ind
+                          << "p = ::omnibuf::write_varint_raw(p, ::omnibuf::encode_zigzag(static_cast<int64_t>("
+                          << member_expr << ")));\n";
+          break;
+        }
+        case FieldType::Enum: {
+          const uint64_t tag = (fnum << 4) | omnibuf::WireSint;
+          out_of_line_out << ind << "p = ::omnibuf::write_const_varint_raw<" << tag << "ULL>(p);\n";
+          out_of_line_out << ind
+                          << "p = ::omnibuf::write_varint_raw(p, ::omnibuf::encode_zigzag(static_cast<int64_t>(static_cast<int32_t>("
+                          << member_expr << "))));\n";
+          break;
+        }
+        case FieldType::Bool: {
+          const uint64_t tag_false = (fnum << 4) | omnibuf::WireBoolFalse;
+          const uint64_t tag_true = (fnum << 4) | omnibuf::WireBoolTrue;
+          out_of_line_out << ind << "p = " << member_expr
+                          << " ? ::omnibuf::write_const_varint_raw<" << tag_true
+                          << "ULL>(p) : ::omnibuf::write_const_varint_raw<" << tag_false
+                          << "ULL>(p);\n";
+          break;
+        }
+        case FieldType::Fixed32:
+        case FieldType::Sfixed32:
+        case FieldType::Float: {
+          const uint64_t tag = (fnum << 4) | scalar_wire_const(f.type);
+          out_of_line_out << ind << "p = ::omnibuf::write_const_varint_raw<" << tag << "ULL>(p);\n";
+          if (f.type == FieldType::Float) {
+            out_of_line_out << ind << "::omnibuf::write_u32_le(p, ::omnibuf::float32_to_bits("
+                            << member_expr << "));\n";
+          } else {
+            out_of_line_out << ind << "::omnibuf::write_u32_le(p, static_cast<uint32_t>("
+                            << member_expr << "));\n";
+          }
+          out_of_line_out << ind << "p += 4;\n";
+          break;
+        }
+        case FieldType::Fixed64:
+        case FieldType::Sfixed64:
+        case FieldType::Double: {
+          const uint64_t tag = (fnum << 4) | scalar_wire_const(f.type);
+          out_of_line_out << ind << "p = ::omnibuf::write_const_varint_raw<" << tag << "ULL>(p);\n";
+          if (f.type == FieldType::Double) {
+            out_of_line_out << ind << "::omnibuf::write_u64_le(p, ::omnibuf::float64_to_bits("
+                            << member_expr << "));\n";
+          } else {
+            out_of_line_out << ind << "::omnibuf::write_u64_le(p, static_cast<uint64_t>("
+                            << member_expr << "));\n";
+          }
+          out_of_line_out << ind << "p += 8;\n";
+          break;
+        }
+        default:
+          break;
+      }
+      out_of_line_out << ind << "b.insert(b.end(), tmp, p);\n";
+      if (!oneof_guard.empty()) {
+        out_of_line_out << "      }\n";
+      }
+      out_of_line_out << "      return nullptr;\n";
+    } else {
+      out_of_line_out << "      if (!dirty_heap_) return nullptr;\n";
+      out_of_line_out << "      ::omnibuf::FastWriter w(b, 128);\n";
+      emit_try_encode_field_fast(out_of_line_out, f, member_expr, is_opt_scalar, oneof_guard,
+                                 catalog, "w", "0", "true", "      ");
+      out_of_line_out << "      w.finish();\n";
+      out_of_line_out << "      return nullptr;\n";
     }
-    emit_try_encode_field_fast(out_of_line_out, f, member_expr, is_opt_scalar, oneof_guard, catalog,
-                               "w", "0", "true", "      ");
-    out_of_line_out << "      break;\n";
     out_of_line_out << "    }\n";
   }
   out_of_line_out << "    default:\n";
-  out_of_line_out << "      break;\n";
+  out_of_line_out << "      return nullptr;\n";
   out_of_line_out << "  }\n";
-  out_of_line_out << "  w.finish();\n";
-  out_of_line_out << "  return nullptr;\n";
   out_of_line_out << "}\n\n";
 
   cls_out << "  [[nodiscard]] bool is_dirty_ord_(size_t ord) const noexcept {\n";
@@ -3934,7 +4419,8 @@ void emit_opaque_class(std::ostringstream& cls_out,
   cls_out << "      dirty_heap_ = std::make_unique<DirtyHeap>();\n";
   cls_out << "    }\n";
   cls_out << "    return *dirty_heap_;\n";
-  cls_out << "  }\n\n";
+  cls_out << "  }\n";
+  cls_out << "  OMNIBUF_NOINLINE void destroy_dirty_heap_() noexcept { dirty_heap_.reset(); }\n\n";
 
   cls_out << "  mutable std::span<const uint8_t> raw_view_{};\n";
   cls_out << "  mutable std::shared_ptr<const std::vector<uint8_t>> backing_{};\n";
@@ -3943,9 +4429,9 @@ void emit_opaque_class(std::ostringstream& cls_out,
   cls_out << "  DirtyScalars dirty_scalars_{};\n";
   cls_out << "  std::unique_ptr<DirtyHeap> dirty_heap_{};\n";
   cls_out << "  mutable uint8_t dir_state_ = 0u;\n";
-  cls_out << "  mutable std::array<uint64_t, " << dirty_words << "> dir_present_{};\n";
+  cls_out << "  mutable std::array<uint64_t, " << dirty_words << "> dir_present_;\n";
   if (num_fields > 0 && num_fields <= 64) {
-    cls_out << "  mutable std::array<uint32_t, " << num_fields << "> dir_offsets_{};\n";
+    cls_out << "  mutable std::array<uint32_t, " << num_fields << "> dir_offsets_;\n";
   } else if (num_fields > 64) {
     cls_out << "  mutable std::vector<uint32_t> dir_offsets_{};\n";
   }
@@ -4285,6 +4771,877 @@ void emit_view_struct(std::ostringstream& cls_out,
   cls_out << "};\n\n";
 }
 
+void emit_clear_borrowed_member(std::ostringstream& out,
+                                const FieldDescriptorProto& f,
+                                std::string_view ident,
+                                bool is_optional_scalar,
+                                const MessageRecord& rec,
+                                const TypeCatalog& catalog,
+                                std::string_view indent) {
+  const bool is_repeated = (f.label == FieldLabel::Repeated);
+  if (f.type == FieldType::Message) {
+    const std::string target = trim_leading_dot(f.type_name);
+    if (catalog.map_entries.contains(target) || is_repeated) {
+      out << indent << ident << ".clear();\n";
+    } else {
+      out << indent << ident << ".reset();\n";
+    }
+  } else if (is_optional_scalar) {
+    out << indent << ident << ".reset();\n";
+  } else if (is_repeated) {
+    out << indent << ident << ".clear();\n";
+  } else if (f.type == FieldType::String || f.type == FieldType::Bytes) {
+    if (has_nonempty_seq_default(f, catalog)) {
+      out << indent << ident << " = " << rec.cpp_qualified << "::" << default_view_fn_name(f)
+          << "();\n";
+    } else {
+      out << indent << ident << " = {};\n";
+    }
+  } else {
+    out << indent << ident << " = " << scalar_default_literal(f, catalog) << ";\n";
+  }
+}
+
+void emit_borrowed_struct(std::ostringstream& out,
+                          const MessagePlan& plan,
+                          const TypeCatalog& catalog) {
+  const MessageRecord& rec = *plan.rec;
+  const DescriptorProto& msg = *rec.desc;
+  const std::string& cls = rec.borrowed_ident;
+
+  out << "struct " << cls << " {\n";
+  for (const auto& ro : plan.real_oneofs) {
+    out << "  enum class " << ro.enum_name << " : uint32_t {\n";
+    out << "    kNotSet = 0,\n";
+    for (size_t fi : ro.field_indices) {
+      out << "    k" << to_pascal_case(msg.fields[fi].name) << " = " << msg.fields[fi].number
+          << "u,\n";
+    }
+    out << "  };\n\n";
+  }
+
+  for (size_t i = 0; i < msg.fields.size(); ++i) {
+    const auto& f = msg.fields[i];
+    const std::string& ident = plan.field_idents[i];
+    const bool is_repeated = (f.label == FieldLabel::Repeated);
+    const bool is_opt_scalar = is_explicit_optional_scalar(f, rec.is_proto2);
+    if (f.type == FieldType::Message) {
+      const std::string target = trim_leading_dot(f.type_name);
+      auto map_it = catalog.map_entries.find(target);
+      if (map_it != catalog.map_entries.end()) {
+        out << "  " << borrowed_map_cpp_type(map_it->second, catalog) << " " << ident << "{};\n";
+      } else if (is_repeated) {
+        out << "  std::vector<" << resolve_cpp_borrowed(f.type_name, catalog) << "> " << ident
+            << "{};\n";
+      } else if (plan.field_uses_box[i]) {
+        out << "  ::omnibuf::Box<" << resolve_cpp_borrowed(f.type_name, catalog) << "> " << ident
+            << "{};\n";
+      } else {
+        out << "  std::optional<" << resolve_cpp_borrowed(f.type_name, catalog) << "> " << ident
+            << "{};\n";
+      }
+    } else if (is_repeated) {
+      out << "  std::vector<" << borrowed_scalar_cpp_type(f, catalog) << "> " << ident << "{};\n";
+    } else if (is_opt_scalar) {
+      out << "  std::optional<" << borrowed_scalar_cpp_type(f, catalog) << "> " << ident << "{};\n";
+    } else if (f.type == FieldType::String || f.type == FieldType::Bytes) {
+      if (has_nonempty_seq_default(f, catalog)) {
+        out << "  " << borrowed_scalar_cpp_type(f, catalog) << " " << ident << " = "
+            << rec.cpp_qualified << "::" << default_view_fn_name(f) << "();\n";
+      } else {
+        out << "  " << borrowed_scalar_cpp_type(f, catalog) << " " << ident << "{};\n";
+      }
+    } else {
+      out << "  " << scalar_cpp_type(f, catalog) << " " << ident << " = "
+          << scalar_default_literal(f, catalog) << ";\n";
+    }
+  }
+  for (const auto& ro : plan.real_oneofs) {
+    out << "  " << ro.enum_name << " " << ro.member_var << " = " << ro.enum_name << "::kNotSet;\n";
+  }
+  if (!msg.fields.empty() || !plan.real_oneofs.empty()) {
+    out << "\n";
+  }
+
+  out << "  void clear();\n";
+  out << "  [[nodiscard]] ::omnibuf::Result<void> unmarshal_omnibuf(std::span<const uint8_t> data, ::omnibuf::DecodeOptions opts = {});\n";
+  out << "  [[nodiscard]] ::omnibuf::Result<void> decode_omnibuf(std::span<const uint8_t> data, int depth, bool merge, bool is_fresh = false, ::omnibuf::DecodeOptions opts = {});\n";
+  out << "  template <bool ClearUnseen>\n";
+  out << "  [[nodiscard]] const char* decode_omnibuf_impl(std::span<const uint8_t> data, int depth, bool merge, ::omnibuf::DecodeState& state);\n";
+  out << "  template <bool ClearUnseen>\n";
+  out << "  [[nodiscard]] OMNIBUF_NOINLINE const char* decode_omnibuf_slow_(std::span<const uint8_t> data, int depth, bool merge, size_t pos, uint64_t seen0, ::omnibuf::DecodeState& state);\n";
+  out << "  [[nodiscard]] const char* decode_omnibuf_raw(std::span<const uint8_t> data, int depth, bool merge, bool is_fresh, ::omnibuf::DecodeState& state);\n";
+  out << "  [[nodiscard]] const char* decode_omnibuf_raw(std::span<const uint8_t> data, int depth, bool merge, bool is_fresh = false);\n";
+  out << "};\n\n";
+}
+
+void emit_borrowed_methods(std::ostringstream& out,
+                           const MessagePlan& plan,
+                           const TypeCatalog& catalog) {
+  const MessageRecord& rec = *plan.rec;
+  const DescriptorProto& msg = *rec.desc;
+  const std::string& cls = rec.borrowed_ident;
+  const size_t seen_words = std::max<size_t>(1, (msg.fields.size() + 63) / 64);
+
+  out << "inline void " << cls << "::clear() {\n";
+  for (size_t i = 0; i < msg.fields.size(); ++i) {
+    const auto& f = msg.fields[i];
+    emit_clear_borrowed_member(out, f, "this->" + plan.field_idents[i],
+                               is_explicit_optional_scalar(f, rec.is_proto2), rec, catalog, "  ");
+  }
+  for (const auto& ro : plan.real_oneofs) {
+    out << "  this->" << ro.member_var << " = " << ro.enum_name << "::kNotSet;\n";
+  }
+  out << "}\n\n";
+
+  out << "inline ::omnibuf::Result<void> " << cls
+      << "::unmarshal_omnibuf(std::span<const uint8_t> data, ::omnibuf::DecodeOptions opts) {\n";
+  out << "  if (data.size() > opts.max_message_bytes) [[unlikely]] {\n";
+  out << "    return ::omnibuf::Error{\"omnibuf: message exceeds max_message_bytes\"};\n";
+  out << "  }\n";
+  out << "  ::omnibuf::DecodeState state{opts, 0};\n";
+  out << "  const char* err = decode_omnibuf_raw(data, 0, false, false, state);\n";
+  out << "  if (err != nullptr) [[unlikely]] return ::omnibuf::Error{err};\n";
+  out << "  return ::omnibuf::Result<void>::success();\n";
+  out << "}\n\n";
+
+  out << "inline ::omnibuf::Result<void> " << cls
+      << "::decode_omnibuf(std::span<const uint8_t> data, int depth, bool merge, bool is_fresh, ::omnibuf::DecodeOptions opts) {\n";
+  out << "  if (data.size() > opts.max_message_bytes) [[unlikely]] {\n";
+  out << "    return ::omnibuf::Error{\"omnibuf: message exceeds max_message_bytes\"};\n";
+  out << "  }\n";
+  out << "  ::omnibuf::DecodeState state{opts, 0};\n";
+  out << "  const char* err = decode_omnibuf_raw(data, depth, merge, is_fresh, state);\n";
+  out << "  if (err != nullptr) [[unlikely]] return ::omnibuf::Error{err};\n";
+  out << "  return ::omnibuf::Result<void>::success();\n";
+  out << "}\n\n";
+
+  out << "inline const char* " << cls
+      << "::decode_omnibuf_raw(std::span<const uint8_t> data, int depth, bool merge, bool is_fresh) {\n";
+  out << "  ::omnibuf::DecodeState state{};\n";
+  out << "  return decode_omnibuf_raw(data, depth, merge, is_fresh, state);\n";
+  out << "}\n\n";
+
+  out << "inline const char* " << cls
+      << "::decode_omnibuf_raw(std::span<const uint8_t> data, int depth, bool merge, bool is_fresh, ::omnibuf::DecodeState& state) {\n";
+  out << "  if (!merge && !is_fresh) {\n";
+  out << "    return decode_omnibuf_impl<true>(data, depth, merge, state);\n";
+  out << "  }\n";
+  out << "  return decode_omnibuf_impl<false>(data, depth, merge, state);\n";
+  out << "}\n\n";
+
+  // Check if message qualifies for the canonical ascending-tag straight-line fast path.
+  bool can_fast_path = !msg.fields.empty() && plan.real_oneofs.empty() && msg.fields.size() <= 16;
+  if (can_fast_path) {
+    uint32_t prev_fnum = 0;
+    for (size_t idx = 0; idx < msg.fields.size(); ++idx) {
+      const auto& f = msg.fields[idx];
+      if (f.number <= prev_fnum || f.number > 1023u ||
+          is_explicit_optional_scalar(f, rec.is_proto2)) {
+        can_fast_path = false;
+        break;
+      }
+      if (f.type == FieldType::Message &&
+          catalog.map_entries.contains(trim_leading_dot(f.type_name))) {
+        can_fast_path = false;
+        break;
+      }
+      prev_fnum = f.number;
+    }
+  }
+
+  out << "template <bool ClearUnseen>\n";
+  out << ((can_fast_path && msg.fields.size() <= 8) ? "OMNIBUF_ALWAYS_INLINE inline const char* "
+                                                    : "inline const char* ")
+      << cls
+      << "::decode_omnibuf_impl(std::span<const uint8_t> data, int depth, bool merge, ::omnibuf::DecodeState& state) {\n";
+  out << "  if (depth > state.opts.max_depth) [[unlikely]] {\n";
+  out << "    return \"omnibuf: max nesting depth exceeded\";\n";
+  out << "  }\n";
+
+  if (can_fast_path) {
+    out << "  if (!merge) [[likely]] {\n";
+    out << "    const size_t n = data.size();\n";
+    out << "    const uint8_t* base = data.data();\n";
+    out << "    size_t pos = 0;\n";
+    for (size_t idx = 0; idx < msg.fields.size(); ++idx) {
+      const auto& f = msg.fields[idx];
+      const std::string ident = "this->" + plan.field_idents[idx];
+      const uint64_t fnum = f.number;
+      const bool is_repeated = (f.label == FieldLabel::Repeated);
+      const uint64_t seen_before = (idx == 0) ? 0ULL : ((uint64_t{1} << idx) - 1u);
+
+      auto emit_tag_check = [&](uint64_t expected_tag) {
+        if (expected_tag <= 127u) {
+          const uint8_t enc = static_cast<uint8_t>((expected_tag << 1) | 1u);
+          out << "    if (pos >= n || base[pos] != " << static_cast<unsigned>(enc)
+              << "u) [[unlikely]] return decode_omnibuf_slow_<ClearUnseen>(data, depth, merge, pos, "
+              << seen_before << "ULL, state);\n";
+          out << "    ++pos;\n";
+        } else {
+          const uint16_t enc = static_cast<uint16_t>((expected_tag << 2) | 2u);
+          out << "    if (n - pos < 2 || ::omnibuf::read_u16_le(base + pos) != "
+              << static_cast<unsigned>(enc)
+              << "u) [[unlikely]] return decode_omnibuf_slow_<ClearUnseen>(data, depth, merge, pos, "
+              << seen_before << "ULL, state);\n";
+          out << "    pos += 2;\n";
+        }
+      };
+
+      if (f.type == FieldType::Bool && !is_repeated) {
+        const uint64_t tf = (fnum << 4) | omnibuf::WireBoolFalse;
+        const uint64_t tt = (fnum << 4) | omnibuf::WireBoolTrue;
+        if (tt <= 127u) {
+          const uint8_t ef = static_cast<uint8_t>((tf << 1) | 1u);
+          const uint8_t et = static_cast<uint8_t>((tt << 1) | 1u);
+          out << "    if (pos >= n || (base[pos] != " << static_cast<unsigned>(ef)
+              << "u && base[pos] != " << static_cast<unsigned>(et)
+              << "u)) [[unlikely]] return decode_omnibuf_slow_<ClearUnseen>(data, depth, merge, pos, "
+              << seen_before << "ULL, state);\n";
+          out << "    " << ident << " = (base[pos++] == " << static_cast<unsigned>(et) << "u);\n";
+        } else {
+          const uint16_t ef = static_cast<uint16_t>((tf << 2) | 2u);
+          const uint16_t et = static_cast<uint16_t>((tt << 2) | 2u);
+          out << "    if (n - pos < 2) [[unlikely]] return decode_omnibuf_slow_<ClearUnseen>(data, depth, merge, pos, "
+              << seen_before << "ULL, state);\n";
+          out << "    {\n";
+          out << "      const uint16_t tv = ::omnibuf::read_u16_le(base + pos);\n";
+          out << "      if (tv != " << static_cast<unsigned>(ef) << "u && tv != "
+              << static_cast<unsigned>(et)
+              << "u) [[unlikely]] return decode_omnibuf_slow_<ClearUnseen>(data, depth, merge, pos, "
+              << seen_before << "ULL, state);\n";
+          out << "      " << ident << " = (tv == " << static_cast<unsigned>(et) << "u);\n";
+          out << "      pos += 2;\n";
+          out << "    }\n";
+        }
+        continue;
+      }
+
+      if (f.type == FieldType::Message) {
+        if (is_repeated) {
+          emit_tag_check((fnum << 4) | omnibuf::WireArray);
+          out << "    {\n";
+          out << "      if (depth + 1 > state.opts.max_depth) [[unlikely]] return \"omnibuf: max nesting depth exceeded\";\n";
+          out << "      const auto ar = ::omnibuf::read_len_slice_fast(data, pos, 2);\n";
+          out << "      if (!ar) [[unlikely]] return ar.err;\n";
+          out << "      const auto body = ar.span();\n";
+          out << "      const auto hdr = ::omnibuf::parse_array_header(body);\n";
+          out << "      if (!hdr.ok || hdr.elem_wt != ::omnibuf::WireSubMsg) [[unlikely]] return \"omnibuf: invalid submsg array header\";\n";
+          out << "      if (!state.charge_elements(hdr.count)) [[unlikely]] return \"omnibuf: max decoded elements exceeded\";\n";
+          out << "      size_t p = hdr.pos;\n";
+          out << "      if (hdr.count <= 64u) [[likely]] {\n";
+          out << "        const size_t existing_sz = " << ident << ".size();\n";
+          out << "        const size_t reuse_n = std::min(existing_sz, hdr.count);\n";
+          out << "        if (hdr.count != existing_sz) " << ident << ".resize(hdr.count);\n";
+          out << "        auto* out_elems = " << ident << ".data();\n";
+          out << "        for (size_t i = 0; i < reuse_n; ++i) {\n";
+          out << "          const auto es = ::omnibuf::read_len_slice_fast(body, p, 0);\n";
+          out << "          if (!es) [[unlikely]] return es.err;\n";
+          out << "          const char* dr = out_elems[i].template decode_omnibuf_impl<true>(es.span(), depth + 2, false, state);\n";
+          out << "          if (dr != nullptr) [[unlikely]] return dr;\n";
+          out << "          p = es.next_pos;\n";
+          out << "        }\n";
+          out << "        for (size_t i = reuse_n; i < hdr.count; ++i) {\n";
+          out << "          const auto es = ::omnibuf::read_len_slice_fast(body, p, 0);\n";
+          out << "          if (!es) [[unlikely]] return es.err;\n";
+          out << "          const char* dr = out_elems[i].template decode_omnibuf_impl<false>(es.span(), depth + 2, false, state);\n";
+          out << "          if (dr != nullptr) [[unlikely]] return dr;\n";
+          out << "          p = es.next_pos;\n";
+          out << "        }\n";
+          out << "      } else {\n";
+          out << "        " << ident << ".clear();\n";
+          out << "        " << ident << ".reserve(::omnibuf::bounded_reserve_target(" << ident
+              << ".capacity(), 0u, hdr.count));\n";
+          out << "        for (size_t i = 0; i < hdr.count; ++i) {\n";
+          out << "          const auto es = ::omnibuf::read_len_slice_fast(body, p, 0);\n";
+          out << "          if (!es) [[unlikely]] return es.err;\n";
+          out << "          auto& elem = " << ident << ".emplace_back();\n";
+          out << "          const char* dr = elem.template decode_omnibuf_impl<false>(es.span(), depth + 2, false, state);\n";
+          out << "          if (dr != nullptr) [[unlikely]] return dr;\n";
+          out << "          p = es.next_pos;\n";
+          out << "        }\n";
+          out << "      }\n";
+          out << "      if (p != body.size()) [[unlikely]] return \"omnibuf: trailing bytes in submsg array\";\n";
+          out << "      pos = ar.next_pos;\n";
+          out << "    }\n";
+        } else {
+          emit_tag_check((fnum << 4) | omnibuf::WireSubMsg);
+          out << "    {\n";
+          out << "      const auto sr = ::omnibuf::read_len_slice_fast(data, pos, 0);\n";
+          out << "      if (!sr) [[unlikely]] return sr.err;\n";
+          out << "      const char* dr = nullptr;\n";
+          out << "      if (!" << ident << ".has_value()) {\n";
+          out << "        " << ident << ".emplace();\n";
+          out << "        dr = " << ident
+              << "->template decode_omnibuf_impl<false>(sr.span(), depth + 1, false, state);\n";
+          out << "      } else {\n";
+          out << "        dr = " << ident
+              << "->template decode_omnibuf_impl<true>(sr.span(), depth + 1, false, state);\n";
+          out << "      }\n";
+          out << "      if (dr != nullptr) [[unlikely]] return dr;\n";
+          out << "      pos = sr.next_pos;\n";
+          out << "    }\n";
+        }
+        continue;
+      }
+
+      if (is_repeated) {
+        emit_tag_check((fnum << 4) | omnibuf::WireArray);
+        out << "    {\n";
+        out << "      if (depth + 1 > state.opts.max_depth) [[unlikely]] return \"omnibuf: max nesting depth exceeded\";\n";
+        out << "      const auto ar = ::omnibuf::read_len_slice_fast(data, pos, 2);\n";
+        out << "      if (!ar) [[unlikely]] return ar.err;\n";
+        switch (f.type) {
+          case FieldType::String:
+            out << "      if (!::omnibuf::assign_string_view_arr_body(" << ident
+                << ", ar.span(), &state)) [[unlikely]] return \"omnibuf: invalid string array\";\n";
+            break;
+          case FieldType::Bytes:
+            out << "      if (!::omnibuf::assign_bytes_view_arr_body(" << ident
+                << ", ar.span(), &state)) [[unlikely]] return \"omnibuf: invalid bytes array\";\n";
+            break;
+          case FieldType::Bool:
+            out << "      " << ident << ".clear();\n";
+            out << "      if (!::omnibuf::append_bool_arr_body(" << ident
+                << ", ar.span(), &state)) [[unlikely]] return \"omnibuf: invalid bool array\";\n";
+            break;
+          case FieldType::Uint32:
+          case FieldType::Uint64:
+            out << "      if (!::omnibuf::assign_uint_arr_body(" << ident
+                << ", ar.span(), &state)) [[unlikely]] return \"omnibuf: invalid uint array\";\n";
+            break;
+          case FieldType::Int32:
+          case FieldType::Sint32:
+          case FieldType::Int64:
+          case FieldType::Sint64:
+          case FieldType::Enum:
+            out << "      if (!::omnibuf::assign_sint_arr_body(" << ident
+                << ", ar.span(), &state)) [[unlikely]] return \"omnibuf: invalid sint array\";\n";
+            break;
+          case FieldType::Fixed32:
+            out << "      " << ident << ".clear();\n";
+            out << "      if (!::omnibuf::append_fixed32_arr_body(" << ident
+                << ", ar.span(), ::omnibuf::WireFixed32, &state)) [[unlikely]] return \"omnibuf: invalid fixed32 array\";\n";
+            break;
+          case FieldType::Sfixed32:
+            out << "      " << ident << ".clear();\n";
+            out << "      if (!::omnibuf::append_fixed32_arr_body(" << ident
+                << ", ar.span(), ::omnibuf::WireSfixed32, &state)) [[unlikely]] return \"omnibuf: invalid sfixed32 array\";\n";
+            break;
+          case FieldType::Float:
+            out << "      " << ident << ".clear();\n";
+            out << "      if (!::omnibuf::append_fixed32_arr_body(" << ident
+                << ", ar.span(), ::omnibuf::WireFloat32, &state)) [[unlikely]] return \"omnibuf: invalid float32 array\";\n";
+            break;
+          case FieldType::Fixed64:
+            out << "      " << ident << ".clear();\n";
+            out << "      if (!::omnibuf::append_fixed64_arr_body(" << ident
+                << ", ar.span(), ::omnibuf::WireFixed64, &state)) [[unlikely]] return \"omnibuf: invalid fixed64 array\";\n";
+            break;
+          case FieldType::Sfixed64:
+            out << "      " << ident << ".clear();\n";
+            out << "      if (!::omnibuf::append_fixed64_arr_body(" << ident
+                << ", ar.span(), ::omnibuf::WireSfixed64, &state)) [[unlikely]] return \"omnibuf: invalid sfixed64 array\";\n";
+            break;
+          case FieldType::Double:
+            out << "      " << ident << ".clear();\n";
+            out << "      if (!::omnibuf::append_fixed64_arr_body(" << ident
+                << ", ar.span(), ::omnibuf::WireFloat64, &state)) [[unlikely]] return \"omnibuf: invalid float64 array\";\n";
+            break;
+          default:
+            break;
+        }
+        out << "      pos = ar.next_pos;\n";
+        out << "    }\n";
+        continue;
+      }
+
+      const uint8_t wt = scalar_wire_const(f.type);
+      emit_tag_check((fnum << 4) | wt);
+      const std::string cpp_t = scalar_cpp_type(f, catalog);
+      switch (f.type) {
+        case FieldType::Uint32:
+        case FieldType::Uint64:
+          out << "    {\n";
+          out << "      uint64_t v = 0;\n";
+          out << "      if (!::omnibuf::read_varint_fast(base, n, pos, v)) [[unlikely]] return \"omnibuf: truncated uint\";\n";
+          out << "      " << ident << " = static_cast<" << cpp_t << ">(v);\n";
+          out << "    }\n";
+          break;
+        case FieldType::Int32:
+        case FieldType::Sint32:
+        case FieldType::Int64:
+        case FieldType::Sint64:
+        case FieldType::Enum:
+          out << "    {\n";
+          out << "      uint64_t v = 0;\n";
+          out << "      if (!::omnibuf::read_varint_fast(base, n, pos, v)) [[unlikely]] return \"omnibuf: truncated sint\";\n";
+          if (f.type == FieldType::Enum) {
+            out << "      " << ident << " = static_cast<" << cpp_t
+                << ">(static_cast<int32_t>(::omnibuf::decode_zigzag(v)));\n";
+          } else {
+            out << "      " << ident << " = static_cast<" << cpp_t
+                << ">(::omnibuf::decode_zigzag(v));\n";
+          }
+          out << "    }\n";
+          break;
+        case FieldType::Fixed32:
+        case FieldType::Sfixed32:
+        case FieldType::Float:
+          out << "    if (n - pos < 4) [[unlikely]] return \"omnibuf: truncated 32-bit scalar\";\n";
+          if (f.type == FieldType::Float) {
+            out << "    " << ident
+                << " = ::omnibuf::bits_to_float32(::omnibuf::read_u32_le(base + pos));\n";
+          } else {
+            out << "    " << ident << " = static_cast<" << cpp_t
+                << ">(::omnibuf::read_u32_le(base + pos));\n";
+          }
+          out << "    pos += 4;\n";
+          break;
+        case FieldType::Fixed64:
+        case FieldType::Sfixed64:
+        case FieldType::Double:
+          out << "    if (n - pos < 8) [[unlikely]] return \"omnibuf: truncated 64-bit scalar\";\n";
+          if (f.type == FieldType::Double) {
+            out << "    " << ident
+                << " = ::omnibuf::bits_to_float64(::omnibuf::read_u64_le(base + pos));\n";
+          } else {
+            out << "    " << ident << " = static_cast<" << cpp_t
+                << ">(::omnibuf::read_u64_le(base + pos));\n";
+          }
+          out << "    pos += 8;\n";
+          break;
+        case FieldType::String:
+          out << "    {\n";
+          out << "      const auto sr = ::omnibuf::read_str_slice_fast(data, pos);\n";
+          out << "      if (!sr) [[unlikely]] return sr.err;\n";
+          out << "      " << ident
+              << " = std::string_view(reinterpret_cast<const char*>(sr.ptr), sr.len);\n";
+          out << "      pos = sr.next_pos;\n";
+          out << "    }\n";
+          break;
+        case FieldType::Bytes:
+          out << "    {\n";
+          out << "      const auto br = ::omnibuf::read_len_slice_fast(data, pos, 0);\n";
+          out << "      if (!br) [[unlikely]] return br.err;\n";
+          out << "      " << ident << " = br.span();\n";
+          out << "      pos = br.next_pos;\n";
+          out << "    }\n";
+          break;
+        default:
+          break;
+      }
+    }
+    out << "    if (pos == n) [[likely]] return nullptr;\n";
+    out << "    return decode_omnibuf_slow_<ClearUnseen>(data, depth, merge, pos, "
+        << ((uint64_t{1} << msg.fields.size()) - 1u) << "ULL, state);\n";
+    out << "  }\n";
+  }
+  out << "  return decode_omnibuf_slow_<ClearUnseen>(data, depth, merge, 0u, 0ULL, state);\n";
+  out << "}\n\n";
+
+  out << "template <bool ClearUnseen>\n";
+  out << "OMNIBUF_NOINLINE inline const char* " << cls
+      << "::decode_omnibuf_slow_(std::span<const uint8_t> data, int depth, bool merge, size_t pos, uint64_t seen0, ::omnibuf::DecodeState& state) {\n";
+  out << "  (void)merge;\n";
+  out << "  std::array<uint64_t, " << seen_words << "> seen_words{};\n";
+  out << "  seen_words[0] = seen0;\n";
+  out << "  (void)seen_words;\n";
+  out << "  const size_t n = data.size();\n";
+  out << "  const uint8_t* base = data.data();\n";
+
+  out << "  while (pos < n) {\n";
+  out << "    uint64_t tag = 0;\n";
+  out << "    const uint8_t b0 = base[pos];\n";
+  out << "    if ((b0 & 1u) != 0) [[likely]] {\n";
+  out << "      tag = static_cast<uint64_t>(b0 >> 1);\n";
+  out << "      ++pos;\n";
+  out << "    } else if ((b0 & 2u) != 0 && pos + 2 <= n) {\n";
+  out << "      tag = static_cast<uint64_t>(::omnibuf::read_u16_le(base + pos) >> 2);\n";
+  out << "      pos += 2;\n";
+  out << "    } else {\n";
+  out << "      const auto [t64, tn] = ::omnibuf::decode_varint(data.subspan(pos));\n";
+  out << "      if (tn == 0 || (t64 >> 4) > ::omnibuf::MAX_FIELD_NUMBER) [[unlikely]] {\n";
+  out << "        return \"omnibuf: invalid tag\";\n";
+  out << "      }\n";
+  out << "      tag = t64;\n";
+  out << "      pos += tn;\n";
+  out << "    }\n";
+  out << "    switch (tag) {\n";
+  out << "      case ::omnibuf::WireSubMsg: {\n";
+  out << "        auto f0 = ::omnibuf::validate_field0(data, pos, ::omnibuf::WireSubMsg, depth, state);\n";
+  out << "        if (!f0) return \"omnibuf: invalid Field #0\";\n";
+  out << "        pos = f0.value();\n";
+  out << "        break;\n";
+  out << "      }\n";
+
+  auto emit_oneof_activate = [&](size_t field_idx, std::string_view ind) {
+    const auto& f = msg.fields[field_idx];
+    if (!is_real_oneof_field(f)) return;
+    const auto& ro = plan.real_oneofs[plan.oneof_idx_to_plan.at(*f.oneof_index)];
+    const std::string case_val = ro.enum_name + "::k" + to_pascal_case(f.name);
+    out << ind << "if (this->" << ro.member_var << " != " << case_val << ") {\n";
+    for (size_t sib_fi : ro.field_indices) {
+      if (sib_fi == field_idx) continue;
+      emit_clear_borrowed_member(out, msg.fields[sib_fi], "this->" + plan.field_idents[sib_fi],
+                                 false, rec, catalog, std::string(ind) + "  ");
+      const size_t sw = sib_fi >> 6;
+      const uint64_t sb = uint64_t{1} << (sib_fi & 63u);
+      out << ind << "  seen_words[" << sw << "] &= ~" << sb << "ULL;\n";
+    }
+    out << ind << "  this->" << ro.member_var << " = " << case_val << ";\n";
+    out << ind << "}\n";
+  };
+
+  for (size_t idx = 0; idx < msg.fields.size(); ++idx) {
+    const auto& f = msg.fields[idx];
+    const std::string ident = "this->" + plan.field_idents[idx];
+    const uint64_t fnum = f.number;
+    const bool is_repeated = (f.label == FieldLabel::Repeated);
+    const size_t word_idx = idx >> 6;
+    const uint64_t bit_mask = uint64_t{1} << (idx & 63u);
+
+    if (f.type == FieldType::Message) {
+      const std::string target = trim_leading_dot(f.type_name);
+      auto map_it = catalog.map_entries.find(target);
+      if (map_it != catalog.map_entries.end()) {
+        const auto& mi = map_it->second;
+        const uint64_t case_tag = (fnum << 4) | omnibuf::WireMap;
+        out << "      case " << case_tag << "ULL: {\n";
+        out << "        if (depth + 1 > state.opts.max_depth) [[unlikely]] return \"omnibuf: max nesting depth exceeded\";\n";
+        out << "        const auto mr = ::omnibuf::read_len_slice_fast(data, pos, 3);\n";
+        out << "        if (!mr) [[unlikely]] return mr.err;\n";
+        out << "        if constexpr (ClearUnseen) {\n";
+        out << "          if ((seen_words[" << word_idx << "] & " << bit_mask << "ULL) == 0) "
+            << ident << ".clear();\n";
+        out << "          seen_words[" << word_idx << "] |= " << bit_mask << "ULL;\n";
+        out << "        }\n";
+        if (mi.val_type == FieldType::Message) {
+          out << "        if (!::omnibuf::decode_submsg_map_body<" << wire_const_expr(mi.key_type)
+              << ">(" << ident << ", mr.span(), [&](std::span<const uint8_t> sb, auto& sv) {\n";
+          out << "          return sv.template decode_omnibuf_impl<false>(sb, depth + 2, false, state) == nullptr;\n";
+          out << "        }, &state)) [[unlikely]] return \"omnibuf: invalid map body\";\n";
+        } else {
+          out << "        if (!::omnibuf::decode_scalar_map_body<" << wire_const_expr(mi.key_type)
+              << ", " << wire_const_expr(mi.val_type) << ">(" << ident
+              << ", mr.span(), &state)) [[unlikely]] return \"omnibuf: invalid map body\";\n";
+        }
+        out << "        pos = mr.next_pos;\n";
+        out << "        break;\n";
+        out << "      }\n";
+        continue;
+      }
+
+      if (is_repeated) {
+        const uint64_t case_tag = (fnum << 4) | omnibuf::WireArray;
+        out << "      case " << case_tag << "ULL: {\n";
+        out << "        if (depth + 1 > state.opts.max_depth) [[unlikely]] return \"omnibuf: max nesting depth exceeded\";\n";
+        out << "        const auto ar = ::omnibuf::read_len_slice_fast(data, pos, 2);\n";
+        out << "        if (!ar) [[unlikely]] return ar.err;\n";
+        out << "        const auto body = ar.span();\n";
+        out << "        const auto hdr = ::omnibuf::parse_array_header(body);\n";
+        out << "        if (!hdr.ok || hdr.elem_wt != ::omnibuf::WireSubMsg) [[unlikely]] return \"omnibuf: invalid submsg array header\";\n";
+        out << "        if (!state.charge_elements(hdr.count)) [[unlikely]] return \"omnibuf: max decoded elements exceeded\";\n";
+        out << "        bool replace_sub = false;\n";
+        out << "        if constexpr (ClearUnseen) {\n";
+        out << "          if ((seen_words[" << word_idx << "] & " << bit_mask
+            << "ULL) == 0) replace_sub = true;\n";
+        out << "          seen_words[" << word_idx << "] |= " << bit_mask << "ULL;\n";
+        out << "        }\n";
+        out << "        size_t p = hdr.pos;\n";
+        out << "        if (hdr.count <= 64u) [[likely]] {\n";
+        out << "          if (replace_sub) {\n";
+        out << "            const size_t existing_sz = " << ident << ".size();\n";
+        out << "            const size_t reuse_n = std::min(existing_sz, hdr.count);\n";
+        out << "            if (hdr.count != existing_sz) " << ident << ".resize(hdr.count);\n";
+        out << "            auto* out_elems = " << ident << ".data();\n";
+        out << "            for (size_t i = 0; i < reuse_n; ++i) {\n";
+        out << "              const auto es = ::omnibuf::read_len_slice_fast(body, p, 0);\n";
+        out << "              if (!es) [[unlikely]] return es.err;\n";
+        out << "              const char* dr = out_elems[i].decode_omnibuf_raw(es.span(), depth + 2, false, false, state);\n";
+        out << "              if (dr != nullptr) [[unlikely]] return dr;\n";
+        out << "              p = es.next_pos;\n";
+        out << "            }\n";
+        out << "            for (size_t i = reuse_n; i < hdr.count; ++i) {\n";
+        out << "              const auto es = ::omnibuf::read_len_slice_fast(body, p, 0);\n";
+        out << "              if (!es) [[unlikely]] return es.err;\n";
+        out << "              const char* dr = out_elems[i].template decode_omnibuf_impl<false>(es.span(), depth + 2, false, state);\n";
+        out << "              if (dr != nullptr) [[unlikely]] return dr;\n";
+        out << "              p = es.next_pos;\n";
+        out << "            }\n";
+        out << "          } else {\n";
+        out << "            const size_t old_sz = " << ident << ".size();\n";
+        out << "            " << ident << ".resize(old_sz + hdr.count);\n";
+        out << "            auto* out_elems = " << ident << ".data() + old_sz;\n";
+        out << "            for (size_t i = 0; i < hdr.count; ++i) {\n";
+        out << "              const auto es = ::omnibuf::read_len_slice_fast(body, p, 0);\n";
+        out << "              if (!es) [[unlikely]] return es.err;\n";
+        out << "              const char* dr = out_elems[i].template decode_omnibuf_impl<false>(es.span(), depth + 2, false, state);\n";
+        out << "              if (dr != nullptr) [[unlikely]] return dr;\n";
+        out << "              p = es.next_pos;\n";
+        out << "            }\n";
+        out << "          }\n";
+        out << "        } else {\n";
+        out << "          if (replace_sub) " << ident << ".clear();\n";
+        out << "          " << ident << ".reserve(::omnibuf::bounded_reserve_target(" << ident
+            << ".capacity(), " << ident << ".size(), hdr.count));\n";
+        out << "          for (size_t i = 0; i < hdr.count; ++i) {\n";
+        out << "            const auto es = ::omnibuf::read_len_slice_fast(body, p, 0);\n";
+        out << "            if (!es) [[unlikely]] return es.err;\n";
+        out << "            auto& elem = " << ident << ".emplace_back();\n";
+        out << "            const char* dr = elem.template decode_omnibuf_impl<false>(es.span(), depth + 2, false, state);\n";
+        out << "            if (dr != nullptr) [[unlikely]] return dr;\n";
+        out << "            p = es.next_pos;\n";
+        out << "          }\n";
+        out << "        }\n";
+        out << "        if (p != body.size()) [[unlikely]] return \"omnibuf: trailing bytes in submsg array\";\n";
+        out << "        pos = ar.next_pos;\n";
+        out << "        break;\n";
+        out << "      }\n";
+        continue;
+      }
+
+      const uint64_t case_tag = (fnum << 4) | omnibuf::WireSubMsg;
+      out << "      case " << case_tag << "ULL: {\n";
+      out << "        const auto sr = ::omnibuf::read_len_slice_fast(data, pos, 0);\n";
+      out << "        if (!sr) [[unlikely]] return sr.err;\n";
+      emit_oneof_activate(idx, "        ");
+      out << "        const bool merge_sub = merge || ((seen_words[" << word_idx << "] & "
+          << bit_mask << "ULL) != 0);\n";
+      out << "        seen_words[" << word_idx << "] |= " << bit_mask << "ULL;\n";
+      out << "        const char* dr = nullptr;\n";
+      out << "        if (!" << ident << ".has_value()) {\n";
+      out << "          " << ident << ".emplace();\n";
+      out << "          dr = " << ident
+          << "->template decode_omnibuf_impl<false>(sr.span(), depth + 1, merge_sub, state);\n";
+      out << "        } else {\n";
+      out << "          dr = " << ident
+          << "->decode_omnibuf_raw(sr.span(), depth + 1, merge_sub, false, state);\n";
+      out << "        }\n";
+      out << "        if (dr != nullptr) [[unlikely]] return dr;\n";
+      out << "        pos = sr.next_pos;\n";
+      out << "        break;\n";
+      out << "      }\n";
+      continue;
+    }
+
+    if (is_repeated) {
+      const uint64_t case_tag = (fnum << 4) | omnibuf::WireArray;
+      out << "      case " << case_tag << "ULL: {\n";
+      out << "        if (depth + 1 > state.opts.max_depth) [[unlikely]] return \"omnibuf: max nesting depth exceeded\";\n";
+      out << "        const auto ar = ::omnibuf::read_len_slice_fast(data, pos, 2);\n";
+      out << "        if (!ar) [[unlikely]] return ar.err;\n";
+      out << "        if constexpr (ClearUnseen) {\n";
+      out << "          if ((seen_words[" << word_idx << "] & " << bit_mask << "ULL) == 0) "
+          << ident << ".clear();\n";
+      out << "          seen_words[" << word_idx << "] |= " << bit_mask << "ULL;\n";
+      out << "        }\n";
+      switch (f.type) {
+        case FieldType::String:
+          out << "        if (!::omnibuf::append_string_view_arr_body(" << ident
+              << ", ar.span(), &state)) [[unlikely]] return \"omnibuf: invalid string array\";\n";
+          break;
+        case FieldType::Bytes:
+          out << "        if (!::omnibuf::append_bytes_view_arr_body(" << ident
+              << ", ar.span(), &state)) [[unlikely]] return \"omnibuf: invalid bytes array\";\n";
+          break;
+        case FieldType::Bool:
+          out << "        if (!::omnibuf::append_bool_arr_body(" << ident
+              << ", ar.span(), &state)) [[unlikely]] return \"omnibuf: invalid bool array\";\n";
+          break;
+        case FieldType::Uint32:
+        case FieldType::Uint64:
+          out << "        if (!::omnibuf::append_uint_arr_body(" << ident
+              << ", ar.span(), &state)) [[unlikely]] return \"omnibuf: invalid uint array\";\n";
+          break;
+        case FieldType::Int32:
+        case FieldType::Sint32:
+        case FieldType::Int64:
+        case FieldType::Sint64:
+        case FieldType::Enum:
+          out << "        if (!::omnibuf::append_sint_arr_body(" << ident
+              << ", ar.span(), &state)) [[unlikely]] return \"omnibuf: invalid sint array\";\n";
+          break;
+        case FieldType::Fixed32:
+          out << "        if (!::omnibuf::append_fixed32_arr_body(" << ident
+              << ", ar.span(), ::omnibuf::WireFixed32, &state)) [[unlikely]] return \"omnibuf: invalid fixed32 array\";\n";
+          break;
+        case FieldType::Sfixed32:
+          out << "        if (!::omnibuf::append_fixed32_arr_body(" << ident
+              << ", ar.span(), ::omnibuf::WireSfixed32, &state)) [[unlikely]] return \"omnibuf: invalid sfixed32 array\";\n";
+          break;
+        case FieldType::Float:
+          out << "        if (!::omnibuf::append_fixed32_arr_body(" << ident
+              << ", ar.span(), ::omnibuf::WireFloat32, &state)) [[unlikely]] return \"omnibuf: invalid float32 array\";\n";
+          break;
+        case FieldType::Fixed64:
+          out << "        if (!::omnibuf::append_fixed64_arr_body(" << ident
+              << ", ar.span(), ::omnibuf::WireFixed64, &state)) [[unlikely]] return \"omnibuf: invalid fixed64 array\";\n";
+          break;
+        case FieldType::Sfixed64:
+          out << "        if (!::omnibuf::append_fixed64_arr_body(" << ident
+              << ", ar.span(), ::omnibuf::WireSfixed64, &state)) [[unlikely]] return \"omnibuf: invalid sfixed64 array\";\n";
+          break;
+        case FieldType::Double:
+          out << "        if (!::omnibuf::append_fixed64_arr_body(" << ident
+              << ", ar.span(), ::omnibuf::WireFloat64, &state)) [[unlikely]] return \"omnibuf: invalid float64 array\";\n";
+          break;
+        default:
+          break;
+      }
+      out << "        pos = ar.next_pos;\n";
+      out << "        break;\n";
+      out << "      }\n";
+      continue;
+    }
+
+    const std::string cpp_t = scalar_cpp_type(f, catalog);
+    if (f.type == FieldType::Bool) {
+      const uint64_t tag_false = (fnum << 4) | omnibuf::WireBoolFalse;
+      const uint64_t tag_true = (fnum << 4) | omnibuf::WireBoolTrue;
+      out << "      case " << tag_false << "ULL: {\n";
+      emit_oneof_activate(idx, "        ");
+      out << "        " << ident << " = false;\n";
+      out << "        if constexpr (ClearUnseen) seen_words[" << word_idx << "] |= " << bit_mask
+          << "ULL;\n";
+      out << "        break;\n";
+      out << "      }\n";
+      out << "      case " << tag_true << "ULL: {\n";
+      emit_oneof_activate(idx, "        ");
+      out << "        " << ident << " = true;\n";
+      out << "        if constexpr (ClearUnseen) seen_words[" << word_idx << "] |= " << bit_mask
+          << "ULL;\n";
+      out << "        break;\n";
+      out << "      }\n";
+      continue;
+    }
+
+    const uint8_t wt = scalar_wire_const(f.type);
+    const uint64_t case_tag = (fnum << 4) | wt;
+    out << "      case " << case_tag << "ULL: {\n";
+    switch (f.type) {
+      case FieldType::Uint32:
+      case FieldType::Uint64:
+        out << "        uint64_t v = 0;\n";
+        out << "        if (!::omnibuf::read_varint_fast(base, n, pos, v)) [[unlikely]] return \"omnibuf: truncated uint\";\n";
+        emit_oneof_activate(idx, "        ");
+        out << "        " << ident << " = static_cast<" << cpp_t << ">(v);\n";
+        break;
+      case FieldType::Int32:
+      case FieldType::Sint32:
+      case FieldType::Int64:
+      case FieldType::Sint64:
+      case FieldType::Enum:
+        out << "        uint64_t v = 0;\n";
+        out << "        if (!::omnibuf::read_varint_fast(base, n, pos, v)) [[unlikely]] return \"omnibuf: truncated sint\";\n";
+        emit_oneof_activate(idx, "        ");
+        if (f.type == FieldType::Enum) {
+          out << "        " << ident << " = static_cast<" << cpp_t
+              << ">(static_cast<int32_t>(::omnibuf::decode_zigzag(v)));\n";
+        } else {
+          out << "        " << ident << " = static_cast<" << cpp_t
+              << ">(::omnibuf::decode_zigzag(v));\n";
+        }
+        break;
+      case FieldType::Fixed32:
+      case FieldType::Sfixed32:
+      case FieldType::Float:
+        out << "        if (n - pos < 4) [[unlikely]] return \"omnibuf: truncated 32-bit scalar\";\n";
+        out << "        const uint32_t bits = ::omnibuf::read_u32_le(base + pos);\n";
+        out << "        pos += 4;\n";
+        emit_oneof_activate(idx, "        ");
+        if (f.type == FieldType::Float) {
+          out << "        " << ident << " = ::omnibuf::bits_to_float32(bits);\n";
+        } else {
+          out << "        " << ident << " = static_cast<" << cpp_t << ">(bits);\n";
+        }
+        break;
+      case FieldType::Fixed64:
+      case FieldType::Sfixed64:
+      case FieldType::Double:
+        out << "        if (n - pos < 8) [[unlikely]] return \"omnibuf: truncated 64-bit scalar\";\n";
+        out << "        const uint64_t bits = ::omnibuf::read_u64_le(base + pos);\n";
+        out << "        pos += 8;\n";
+        emit_oneof_activate(idx, "        ");
+        if (f.type == FieldType::Double) {
+          out << "        " << ident << " = ::omnibuf::bits_to_float64(bits);\n";
+        } else {
+          out << "        " << ident << " = static_cast<" << cpp_t << ">(bits);\n";
+        }
+        break;
+      case FieldType::String:
+        out << "        const auto sr = ::omnibuf::read_str_slice_fast(data, pos);\n";
+        out << "        if (!sr) [[unlikely]] return sr.err;\n";
+        emit_oneof_activate(idx, "        ");
+        out << "        " << ident
+            << " = std::string_view(reinterpret_cast<const char*>(sr.ptr), sr.len);\n";
+        out << "        pos = sr.next_pos;\n";
+        break;
+      case FieldType::Bytes:
+        out << "        const auto br = ::omnibuf::read_len_slice_fast(data, pos, 0);\n";
+        out << "        if (!br) [[unlikely]] return br.err;\n";
+        emit_oneof_activate(idx, "        ");
+        out << "        " << ident << " = br.span();\n";
+        out << "        pos = br.next_pos;\n";
+        break;
+      default:
+        break;
+    }
+    out << "        if constexpr (ClearUnseen) seen_words[" << word_idx << "] |= " << bit_mask
+        << "ULL;\n";
+    out << "        break;\n";
+    out << "      }\n";
+  }
+
+  out << "      default: {\n";
+  out << "        const uint32_t fnum = static_cast<uint32_t>(tag >> 4);\n";
+  out << "        const uint8_t wt = static_cast<uint8_t>(tag & 0x0Fu);\n";
+  out << "        if (fnum == 0) [[unlikely]] return \"omnibuf: invalid field number 0\";\n";
+  out << "        auto sk = ::omnibuf::validate_value(data, pos, wt, depth, state);\n";
+  out << "        if (!sk) [[unlikely]] return \"omnibuf: invalid unknown field\";\n";
+  out << "        pos = sk.value();\n";
+  out << "        break;\n";
+  out << "      }\n";
+  out << "    }\n";
+  out << "  }\n";
+
+  if (!msg.fields.empty() || !plan.real_oneofs.empty()) {
+    out << "  if constexpr (ClearUnseen) {\n";
+    if (!msg.fields.empty() && msg.fields.size() <= 64) {
+      const uint64_t all_mask =
+          (msg.fields.size() == 64) ? ~uint64_t{0} : ((uint64_t{1} << msg.fields.size()) - 1u);
+      out << "  if ((seen_words[0] & " << all_mask << "ULL) != " << all_mask << "ULL) {\n";
+    } else {
+      out << "  {\n";
+    }
+    for (size_t idx = 0; idx < msg.fields.size(); ++idx) {
+      const auto& f = msg.fields[idx];
+      const bool is_opt_scalar = is_explicit_optional_scalar(f, rec.is_proto2);
+      const size_t word_idx = idx >> 6;
+      const uint64_t bit_mask = uint64_t{1} << (idx & 63u);
+      out << "    if ((seen_words[" << word_idx << "] & " << bit_mask << "ULL) == 0) {\n";
+      emit_clear_borrowed_member(out, f, "this->" + plan.field_idents[idx], is_opt_scalar, rec,
+                                 catalog, "      ");
+      out << "    }\n";
+    }
+    for (const auto& ro : plan.real_oneofs) {
+      out << "    if (";
+      for (size_t j = 0; j < ro.field_indices.size(); ++j) {
+        if (j > 0) out << " && ";
+        const size_t fi = ro.field_indices[j];
+        out << "(seen_words[" << (fi >> 6) << "] & " << (uint64_t{1} << (fi & 63u)) << "ULL) == 0";
+      }
+      out << ") {\n";
+      out << "      this->" << ro.member_var << " = " << ro.enum_name << "::kNotSet;\n";
+      out << "    }\n";
+    }
+    out << "  }\n";
+    out << "  }\n";
+  }
+  out << "  return nullptr;\n";
+  out << "}\n\n";
+}
+
 GeneratedFile generate_header_for_file(const FileDescriptorProto& file,
                                        const TypeCatalog& catalog,
                                        std::unordered_set<std::string>& defined_messages) {
@@ -4352,6 +5709,9 @@ GeneratedFile generate_header_for_file(const FileDescriptorProto& file,
   for (const auto& plan : ordered_plans) {
     out << "struct " << plan.rec->view_ident << ";\n";
   }
+  for (const auto& plan : ordered_plans) {
+    out << "struct " << plan.rec->borrowed_ident << ";\n";
+  }
   if (!ordered_plans.empty()) {
     out << "\n";
   }
@@ -4371,6 +5731,15 @@ GeneratedFile generate_header_for_file(const FileDescriptorProto& file,
   }
   out << view_structs_out.str();
   out << view_methods_out.str();
+
+  std::ostringstream borrowed_structs_out;
+  std::ostringstream borrowed_methods_out;
+  for (const auto& plan : ordered_plans) {
+    emit_borrowed_struct(borrowed_structs_out, plan, catalog);
+    emit_borrowed_methods(borrowed_methods_out, plan, catalog);
+  }
+  out << borrowed_structs_out.str();
+  out << borrowed_methods_out.str();
 
   if (!cpp_ns.empty()) {
     out << "}  // namespace " << cpp_ns << "\n";
