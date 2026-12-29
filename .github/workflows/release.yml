@@ -42,29 +42,59 @@ jobs:
   build:
     name: Build protoc-gen-omnibuf-cpp (${{ matrix.os_label }})
     needs: verify
+    timeout-minutes: 25
     runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
             os_label: linux-amd64
             ext: tar.gz
+            zig_target: ""
           - runner: ubuntu-24.04-arm
             os_label: linux-arm64
             ext: tar.gz
-          - runner: macos-latest
+            zig_target: ""
+          - runner: ubuntu-24.04
             os_label: darwin-arm64
             ext: tar.gz
-          - runner: macos-15-intel
+            zig_target: aarch64-macos
+          - runner: ubuntu-24.04
             os_label: darwin-amd64
             ext: tar.gz
+            zig_target: x86_64-macos
           - runner: windows-latest
             os_label: windows-amd64
             ext: zip
+            zig_target: ""
     steps:
       - uses: actions/checkout@v7
 
+      - name: Setup mise for Zig cross-compilation
+        if: matrix.zig_target != ''
+        uses: jdx/mise-action@v5
+        with:
+          install: false
+          cache: false
+
+      - name: Cross-compile protoc-gen-omnibuf-cpp for macOS via Zig
+        if: matrix.zig_target != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          mise exec zig@0.17.1 -- zig c++ \
+            -std=c++20 -O3 -DNDEBUG \
+            -Wall -Wextra -Wpedantic -Werror \
+            -target "${{ matrix.zig_target }}" \
+            -Iinclude \
+            tools/protoc_gen_omnibuf_cpp.cpp \
+            -o build/protoc-gen-omnibuf-cpp
+          file build/protoc-gen-omnibuf-cpp
+
       - name: Build protoc-gen-omnibuf-cpp (Release)
+        if: matrix.zig_target == ''
         shell: bash
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DOMNIBUF_BUILD_TESTS=OFF -DOMNIBUF_BUILD_PLUGIN=ON
