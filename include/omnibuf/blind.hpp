@@ -879,6 +879,84 @@ inline void append_json_escaped_string(std::string& out, std::string_view s) {
   out.push_back('"');
 }
 
+template <typename T>
+inline void append_canonical_json_float(std::string& out, T x) {
+  if (x == 0) {
+    out += std::signbit(x) ? "-0" : "0";
+    return;
+  }
+  const bool is_neg = std::signbit(x);
+  const T abs_x = is_neg ? -x : x;
+  char buf[64];
+  auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), abs_x, std::chars_format::scientific);
+  (void)ec;
+  const std::string_view sv(buf, static_cast<size_t>(ptr - buf));
+  const size_t e_pos = sv.find_first_of("eE");
+  const std::string_view mant = (e_pos == std::string_view::npos) ? sv : sv.substr(0, e_pos);
+  int raw_exp = 0;
+  if (e_pos != std::string_view::npos) {
+    const char* exp_start = sv.data() + e_pos + 1;
+    const char* exp_end = sv.data() + sv.size();
+    if (exp_start < exp_end && *exp_start == '+') {
+      ++exp_start;
+    }
+    std::from_chars(exp_start, exp_end, raw_exp);
+  }
+
+  char digits[32];
+  size_t dlen = 0;
+  size_t dot_pos = mant.size();
+  for (size_t i = 0; i < mant.size(); ++i) {
+    if (mant[i] == '.') {
+      dot_pos = i;
+    } else if (dlen < sizeof(digits)) {
+      digits[dlen++] = mant[i];
+    }
+  }
+  size_t lead = 0;
+  while (lead < dlen && digits[lead] == '0') ++lead;
+  if (lead == dlen) {
+    out += is_neg ? "-0" : "0";
+    return;
+  }
+  const int sci_exp = raw_exp + static_cast<int>(dot_pos) - static_cast<int>(lead) - 1;
+  size_t end = dlen;
+  while (end > lead + 1 && digits[end - 1] == '0') --end;
+  const std::string_view sig(digits + lead, end - lead);
+
+  if (is_neg) out.push_back('-');
+  if (sci_exp >= -6 && sci_exp <= 20) {
+    const int point_pos = sci_exp + 1;
+    if (point_pos <= 0) {
+      out += "0.";
+      out.append(static_cast<size_t>(-point_pos), '0');
+      out.append(sig);
+    } else if (static_cast<size_t>(point_pos) >= sig.size()) {
+      out.append(sig);
+      out.append(static_cast<size_t>(point_pos) - sig.size(), '0');
+    } else {
+      out.append(sig.substr(0, static_cast<size_t>(point_pos)));
+      out.push_back('.');
+      out.append(sig.substr(static_cast<size_t>(point_pos)));
+    }
+  } else {
+    out.push_back(sig[0]);
+    if (sig.size() > 1) {
+      out.push_back('.');
+      out.append(sig.substr(1));
+    }
+    if (sci_exp >= 0) {
+      out += "e+";
+    } else {
+      out.push_back('e');
+    }
+    char exp_buf[16];
+    auto [eptr, eec] = std::to_chars(exp_buf, exp_buf + sizeof(exp_buf), sci_exp);
+    (void)eec;
+    out.append(exp_buf, eptr);
+  }
+}
+
 inline void append_blind_value_json(std::string& out,
                                     const BlindValue& val,
                                     bool& has_non_finite,
@@ -903,23 +981,7 @@ inline void append_blind_value_json(std::string& out,
             out += "null";
             return;
           }
-          if (x == 0) {
-            out += std::signbit(x) ? "-0" : "0";
-            return;
-          }
-          const double abs_v = std::fabs(static_cast<double>(x));
-          const bool fixed_range = (abs_v >= 1e-6 && abs_v < 1e21);
-          char buf[64];
-          auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), x,
-                                         fixed_range ? std::chars_format::fixed
-                                                     : std::chars_format::general);
-          (void)ec;
-          std::string_view sv(buf, static_cast<size_t>(ptr - buf));
-          if (fixed_range && sv.find('.') != std::string_view::npos) {
-            while (!sv.empty() && sv.back() == '0') sv.remove_suffix(1);
-            if (!sv.empty() && sv.back() == '.') sv.remove_suffix(1);
-          }
-          out.append(sv.data(), sv.size());
+          append_canonical_json_float(out, x);
         } else if constexpr (std::is_same_v<T, std::string>) {
           append_json_escaped_string(out, x);
         } else if constexpr (std::is_same_v<T, BlindBytes>) {

@@ -360,6 +360,36 @@ void test_field0_and_blind_json() {
     CHECK(!omnibuf::decode_blind_json(nan_pkt).ok());
   }
 
+  // Float32 blind JSON must use shortest round-trip decimal (matching Go/Rust/JS),
+  // not exact binary integer expansion from std::chars_format::fixed.
+  {
+    struct F32Case {
+      uint32_t bits;
+      const char* want;
+    };
+    const F32Case cases[] = {
+        {0x358637bdU, "{\"field_13\":0.000001}"},
+        {0x358637bcU, "{\"field_13\":9.999999e-7}"},
+        {0x51ba43b7U, "{\"field_13\":100000000000}"},
+        {0x58635fa9U, "{\"field_13\":1000000000000000}"},
+        {0x60ad78ecU, "{\"field_13\":100000000000000000000}"},
+        {0x62506d97U, "{\"field_13\":961204900000000000000}"},
+        {0x6258d727U, "{\"field_13\":1e+21}"},
+        {0x00000001U, "{\"field_13\":1e-45}"},
+        {0x7f7fffffU, "{\"field_13\":3.4028235e+38}"},
+    };
+    for (const auto& tc : cases) {
+      float f = 0.0f;
+      std::memcpy(&f, &tc.bits, sizeof(f));
+      omnibuf::Encoder f_enc;
+      f_enc.write_float32(13, f);
+      const auto f_pkt = std::move(f_enc).finish();
+      const auto f_js = omnibuf::decode_blind_json(f_pkt);
+      CHECK(f_js.ok());
+      CHECK(f_js.value() == tc.want);
+    }
+  }
+
   // Recursive TreeNode self_describing Field #0 must preserve child field names across depths
   omnibuf::conformance::TreeNode tree;
   tree.id = 1;
