@@ -26,6 +26,18 @@
 #ifdef OMNIBUF_HAS_LIBPROTOBUF
 #include "libprotobuf_peer.hpp"
 #endif
+#ifdef OMNIBUF_HAS_FLATBUFFERS
+#include "flatbuffers_peer.hpp"
+#endif
+#ifdef OMNIBUF_HAS_CAPNPROTO
+#include "capnp_peer.hpp"
+#endif
+#ifdef OMNIBUF_HAS_MSGPACK
+#include "msgpack_peer.hpp"
+#endif
+#ifdef OMNIBUF_HAS_AVRO
+#include "avro_peer.hpp"
+#endif
 
 // RegisterStruct traits for omnibuf::bench::{Location, Neighbor, PeerUpdate}
 // so OmniBuf (C++ Struct) benchmarks StructTraits<T> reflection on the exact same data model.
@@ -153,7 +165,21 @@ inline void sink_bytes(const std::vector<uint8_t>& out) {
   do_not_optimize(sz);
 }
 
-#ifdef OMNIBUF_HAS_LIBPROTOBUF
+[[maybe_unused]] inline void sink_span(std::span<const uint8_t> out) {
+  const uint8_t* ptr = out.data();
+  const size_t sz = out.size();
+  do_not_optimize(ptr);
+  do_not_optimize(sz);
+}
+
+[[maybe_unused]] inline void sink_string_view(std::string_view out) {
+  const char* ptr = out.data();
+  const size_t sz = out.size();
+  do_not_optimize(ptr);
+  do_not_optimize(sz);
+}
+
+#if defined(OMNIBUF_HAS_LIBPROTOBUF) || defined(OMNIBUF_HAS_AVRO)
 inline void sink_string(const std::string& out) {
   const char* ptr = out.data();
   const size_t sz = out.size();
@@ -1379,6 +1405,103 @@ int main(int argc, char** argv) {
   const std::vector<uint8_t> libpb_routing_32_bytes(libpb_routing_32_str.begin(),
                                                     libpb_routing_32_str.end());
 #endif
+#ifdef OMNIBUF_HAS_FLATBUFFERS
+  const auto fb_sample = omnibuf_bench_fb::make_sample_input();
+  const std::vector<uint8_t> fb_bytes = omnibuf_bench_fb::encode_copy(*fb_sample);
+  if (fb_bytes.size() != 600) {
+    std::fprintf(stderr, "omnibuf_bench: expected 600B FlatBuffers packet, got %zu\n",
+                 fb_bytes.size());
+    return EXIT_FAILURE;
+  }
+  {
+    uint64_t fb_cs = 0;
+    std::string_view fb_city;
+    if (!omnibuf_bench_fb::decode_and_checksum(fb_bytes, fb_cs) ||
+        fb_cs != expected_sample_checksum ||
+        !omnibuf_bench_fb::lookup_city(fb_bytes, fb_city) || fb_city != "Frankfurt") {
+      std::fprintf(stderr, "omnibuf_bench: FlatBuffers round-trip or lookup mismatch\n");
+      return EXIT_FAILURE;
+    }
+  }
+  const auto fb_shifted = omnibuf_bench_fb::make_shifted_input();
+  const std::vector<uint8_t> fb_shifted_bytes = omnibuf_bench_fb::encode_copy(*fb_shifted);
+  const auto fb_routing_32 = omnibuf_bench_fb::make_routing_32_input();
+  const std::vector<uint8_t> fb_routing_32_bytes = omnibuf_bench_fb::encode_copy(*fb_routing_32);
+#endif
+#ifdef OMNIBUF_HAS_CAPNPROTO
+  const auto capnp_sample = omnibuf_bench_capnp::make_sample_input();
+  const std::vector<uint8_t> capnp_bytes = omnibuf_bench_capnp::encode_copy(*capnp_sample);
+  if (capnp_bytes.size() != 560) {
+    std::fprintf(stderr, "omnibuf_bench: expected 560B Cap'n Proto packet, got %zu\n",
+                 capnp_bytes.size());
+    return EXIT_FAILURE;
+  }
+  {
+    uint64_t capnp_cs = 0;
+    std::string_view capnp_city;
+    if (!omnibuf_bench_capnp::decode_and_checksum(capnp_bytes, capnp_cs) ||
+        capnp_cs != expected_sample_checksum ||
+        !omnibuf_bench_capnp::lookup_city(capnp_bytes, capnp_city) || capnp_city != "Frankfurt") {
+      std::fprintf(stderr, "omnibuf_bench: Cap'n Proto round-trip or lookup mismatch\n");
+      return EXIT_FAILURE;
+    }
+  }
+  const auto capnp_shifted = omnibuf_bench_capnp::make_shifted_input();
+  const std::vector<uint8_t> capnp_shifted_bytes = omnibuf_bench_capnp::encode_copy(*capnp_shifted);
+  const auto capnp_routing_32 = omnibuf_bench_capnp::make_routing_32_input();
+  const std::vector<uint8_t> capnp_routing_32_bytes =
+      omnibuf_bench_capnp::encode_copy(*capnp_routing_32);
+#endif
+#ifdef OMNIBUF_HAS_MSGPACK
+  const auto mp_sample = omnibuf_bench_msgpack::make_sample_handle();
+  const std::vector<uint8_t> mp_bytes = omnibuf_bench_msgpack::encode_copy(*mp_sample);
+  if (mp_bytes.size() != 626) {
+    std::fprintf(stderr, "omnibuf_bench: expected 626B MessagePack packet, got %zu\n",
+                 mp_bytes.size());
+    return EXIT_FAILURE;
+  }
+  {
+    uint64_t mp_cs = 0;
+    std::string_view mp_city;
+    if (!omnibuf_bench_msgpack::decode_and_checksum(mp_bytes, mp_cs) ||
+        mp_cs != expected_sample_checksum ||
+        !omnibuf_bench_msgpack::lookup_city(mp_bytes, mp_city) || mp_city != "Frankfurt") {
+      std::fprintf(stderr, "omnibuf_bench: MessagePack round-trip or lookup mismatch\n");
+      return EXIT_FAILURE;
+    }
+  }
+  const auto mp_shifted = omnibuf_bench_msgpack::make_shifted_handle();
+  const std::vector<uint8_t> mp_shifted_bytes = omnibuf_bench_msgpack::encode_copy(*mp_shifted);
+  const auto mp_routing_32 = omnibuf_bench_msgpack::make_routing_32_handle();
+  const std::vector<uint8_t> mp_routing_32_bytes =
+      omnibuf_bench_msgpack::encode_copy(*mp_routing_32);
+#endif
+#ifdef OMNIBUF_HAS_AVRO
+  const auto avro_sample = omnibuf_bench_avro::make_sample_handle();
+  const std::vector<uint8_t> avro_bytes = omnibuf_bench_avro::encode_copy(*avro_sample);
+  if (avro_bytes.size() != 309) {
+    std::fprintf(stderr, "omnibuf_bench: expected 309B Avro packet, got %zu\n",
+                 avro_bytes.size());
+    return EXIT_FAILURE;
+  }
+  {
+    uint64_t avro_cs = 0;
+    auto avro_check_scratch = omnibuf_bench_avro::make_scratch();
+    std::string avro_city;
+    if (!omnibuf_bench_avro::decode_and_checksum(avro_bytes, avro_cs) ||
+        avro_cs != expected_sample_checksum ||
+        !omnibuf_bench_avro::lookup_city(*avro_check_scratch, avro_bytes, avro_city) ||
+        avro_city != "Frankfurt") {
+      std::fprintf(stderr, "omnibuf_bench: Avro round-trip or lookup mismatch\n");
+      return EXIT_FAILURE;
+    }
+  }
+  const auto avro_shifted = omnibuf_bench_avro::make_shifted_handle();
+  const std::vector<uint8_t> avro_shifted_bytes = omnibuf_bench_avro::encode_copy(*avro_shifted);
+  const auto avro_routing_32 = omnibuf_bench_avro::make_routing_32_handle();
+  const std::vector<uint8_t> avro_routing_32_bytes =
+      omnibuf_bench_avro::encode_copy(*avro_routing_32);
+#endif
 
   // Strict wire-size and full 11-field checksum invariants before timing
   if (omnibuf_gen_bytes.size() != 366 || omnibuf_struct_bytes.size() != 366 ||
@@ -1471,6 +1594,55 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "omnibuf_bench: mutate_sequence JSON verification failed\n");
       return EXIT_FAILURE;
     }
+
+#ifdef OMNIBUF_HAS_FLATBUFFERS
+    {
+      auto fb_sc = omnibuf_bench_fb::make_builder_scratch(1024);
+      const auto m_fb = omnibuf_bench_fb::mutate_sequence(*fb_sc, fb_bytes);
+      uint64_t cs = 0;
+      if (m_fb.empty() || !omnibuf_bench_fb::decode_and_checksum(m_fb, cs) ||
+          cs != expected_mutated_checksum) {
+        std::fprintf(stderr, "omnibuf_bench: mutate_sequence FlatBuffers verification failed\n");
+        return EXIT_FAILURE;
+      }
+    }
+#endif
+#ifdef OMNIBUF_HAS_CAPNPROTO
+    {
+      auto capnp_sc = omnibuf_bench_capnp::make_encode_scratch(8192);
+      const auto m_capnp = omnibuf_bench_capnp::mutate_sequence(*capnp_sc, capnp_bytes);
+      uint64_t cs = 0;
+      if (m_capnp.empty() || !omnibuf_bench_capnp::decode_and_checksum(m_capnp, cs) ||
+          cs != expected_mutated_checksum) {
+        std::fprintf(stderr, "omnibuf_bench: mutate_sequence Cap'n Proto verification failed\n");
+        return EXIT_FAILURE;
+      }
+    }
+#endif
+#ifdef OMNIBUF_HAS_MSGPACK
+    {
+      auto mp_sc = omnibuf_bench_msgpack::make_scratch();
+      const auto m_mp = omnibuf_bench_msgpack::mutate_sequence(*mp_sc, mp_bytes);
+      uint64_t cs = 0;
+      if (m_mp.empty() || !omnibuf_bench_msgpack::decode_and_checksum(m_mp, cs) ||
+          cs != expected_mutated_checksum) {
+        std::fprintf(stderr, "omnibuf_bench: mutate_sequence MessagePack verification failed\n");
+        return EXIT_FAILURE;
+      }
+    }
+#endif
+#ifdef OMNIBUF_HAS_AVRO
+    {
+      auto avro_sc = omnibuf_bench_avro::make_scratch();
+      const auto m_avro = omnibuf_bench_avro::mutate_sequence(*avro_sc, avro_bytes);
+      uint64_t cs = 0;
+      if (m_avro.empty() || !omnibuf_bench_avro::decode_and_checksum(m_avro, cs) ||
+          cs != expected_mutated_checksum) {
+        std::fprintf(stderr, "omnibuf_bench: mutate_sequence Avro verification failed\n");
+        return EXIT_FAILURE;
+      }
+    }
+#endif
   }
 
   // Stress workload 5: Large Embedded Message Encode (>16 KiB container length header shifts)
@@ -1500,6 +1672,46 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "omnibuf_bench: shifted round-trip checksum mismatch\n");
       return EXIT_FAILURE;
     }
+#ifdef OMNIBUF_HAS_FLATBUFFERS
+    {
+      uint64_t cs = 0;
+      if (!omnibuf_bench_fb::decode_and_checksum(fb_shifted_bytes, cs) ||
+          cs != expected_shifted_checksum) {
+        std::fprintf(stderr, "omnibuf_bench: FlatBuffers shifted checksum mismatch\n");
+        return EXIT_FAILURE;
+      }
+    }
+#endif
+#ifdef OMNIBUF_HAS_CAPNPROTO
+    {
+      uint64_t cs = 0;
+      if (!omnibuf_bench_capnp::decode_and_checksum(capnp_shifted_bytes, cs) ||
+          cs != expected_shifted_checksum) {
+        std::fprintf(stderr, "omnibuf_bench: Cap'n Proto shifted checksum mismatch\n");
+        return EXIT_FAILURE;
+      }
+    }
+#endif
+#ifdef OMNIBUF_HAS_MSGPACK
+    {
+      uint64_t cs = 0;
+      if (!omnibuf_bench_msgpack::decode_and_checksum(mp_shifted_bytes, cs) ||
+          cs != expected_shifted_checksum) {
+        std::fprintf(stderr, "omnibuf_bench: MessagePack shifted checksum mismatch\n");
+        return EXIT_FAILURE;
+      }
+    }
+#endif
+#ifdef OMNIBUF_HAS_AVRO
+    {
+      uint64_t cs = 0;
+      if (!omnibuf_bench_avro::decode_and_checksum(avro_shifted_bytes, cs) ||
+          cs != expected_shifted_checksum) {
+        std::fprintf(stderr, "omnibuf_bench: Avro shifted checksum mismatch\n");
+        return EXIT_FAILURE;
+      }
+    }
+#endif
   }
 
   // Stress workload 6: Embedded Message Growth (32 trailing neighbors, location grows to >16 KiB)
@@ -1537,6 +1749,18 @@ int main(int argc, char** argv) {
   size_t grown_omni_wire_bytes = 0;
   [[maybe_unused]] size_t grown_pb_wire_bytes = 0;
   size_t grown_json_wire_bytes = 0;
+#ifdef OMNIBUF_HAS_FLATBUFFERS
+  size_t grown_fb_wire_bytes = 0;
+#endif
+#ifdef OMNIBUF_HAS_CAPNPROTO
+  size_t grown_capnp_wire_bytes = 0;
+#endif
+#ifdef OMNIBUF_HAS_MSGPACK
+  size_t grown_mp_wire_bytes = 0;
+#endif
+#ifdef OMNIBUF_HAS_AVRO
+  size_t grown_avro_wire_bytes = 0;
+#endif
   {
     std::vector<uint8_t> g_omni;
     splice_location_datacenter(g_omni, routing_32_omni, grown_dc);
@@ -1575,6 +1799,62 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "omnibuf_bench: mutate_embedded_grow JSON verification failed\n");
       return EXIT_FAILURE;
     }
+
+#ifdef OMNIBUF_HAS_FLATBUFFERS
+    {
+      auto fb_sc = omnibuf_bench_fb::make_builder_scratch(32768);
+      const auto g_fb = omnibuf_bench_fb::mutate_embedded_grow(*fb_sc, fb_routing_32_bytes, grown_dc);
+      grown_fb_wire_bytes = g_fb.size();
+      uint64_t cs = 0;
+      if (g_fb.empty() || !omnibuf_bench_fb::decode_and_checksum(g_fb, cs) ||
+          cs != expected_grown_checksum) {
+        std::fprintf(stderr, "omnibuf_bench: mutate_embedded_grow FlatBuffers verification failed\n");
+        return EXIT_FAILURE;
+      }
+    }
+#endif
+#ifdef OMNIBUF_HAS_CAPNPROTO
+    {
+      auto capnp_sc = omnibuf_bench_capnp::make_encode_scratch(8192);
+      const auto g_capnp =
+          omnibuf_bench_capnp::mutate_embedded_grow(*capnp_sc, capnp_routing_32_bytes, grown_dc);
+      grown_capnp_wire_bytes = g_capnp.size();
+      uint64_t cs = 0;
+      if (g_capnp.empty() || !omnibuf_bench_capnp::decode_and_checksum(g_capnp, cs) ||
+          cs != expected_grown_checksum) {
+        std::fprintf(stderr, "omnibuf_bench: mutate_embedded_grow Cap'n Proto verification failed\n");
+        return EXIT_FAILURE;
+      }
+    }
+#endif
+#ifdef OMNIBUF_HAS_MSGPACK
+    {
+      auto mp_sc = omnibuf_bench_msgpack::make_scratch();
+      const auto g_mp =
+          omnibuf_bench_msgpack::mutate_embedded_grow(*mp_sc, mp_routing_32_bytes, grown_dc);
+      grown_mp_wire_bytes = g_mp.size();
+      uint64_t cs = 0;
+      if (g_mp.empty() || !omnibuf_bench_msgpack::decode_and_checksum(g_mp, cs) ||
+          cs != expected_grown_checksum) {
+        std::fprintf(stderr, "omnibuf_bench: mutate_embedded_grow MessagePack verification failed\n");
+        return EXIT_FAILURE;
+      }
+    }
+#endif
+#ifdef OMNIBUF_HAS_AVRO
+    {
+      auto avro_sc = omnibuf_bench_avro::make_scratch();
+      const auto g_avro =
+          omnibuf_bench_avro::mutate_embedded_grow(*avro_sc, avro_routing_32_bytes, grown_dc);
+      grown_avro_wire_bytes = g_avro.size();
+      uint64_t cs = 0;
+      if (g_avro.empty() || !omnibuf_bench_avro::decode_and_checksum(g_avro, cs) ||
+          cs != expected_grown_checksum) {
+        std::fprintf(stderr, "omnibuf_bench: mutate_embedded_grow Avro verification failed\n");
+        return EXIT_FAILURE;
+      }
+    }
+#endif
   }
 
   const std::string runtime = detect_runtime();
@@ -1605,6 +1885,20 @@ int main(int argc, char** argv) {
   libpb_out.reserve(65536);
   std::string libpb_city;
   libpb_city.reserve(64);
+#endif
+#ifdef OMNIBUF_HAS_FLATBUFFERS
+  auto fb_scratch = omnibuf_bench_fb::make_builder_scratch(65536);
+#endif
+#ifdef OMNIBUF_HAS_CAPNPROTO
+  auto capnp_scratch = omnibuf_bench_capnp::make_encode_scratch(8192);
+#endif
+#ifdef OMNIBUF_HAS_MSGPACK
+  auto mp_scratch = omnibuf_bench_msgpack::make_scratch();
+#endif
+#ifdef OMNIBUF_HAS_AVRO
+  auto avro_scratch = omnibuf_bench_avro::make_scratch();
+  std::string avro_city;
+  avro_city.reserve(64);
 #endif
 
   // 1. Encode
@@ -1642,6 +1936,54 @@ int main(int argc, char** argv) {
                 sink_string(libpb_out);
               },
               false, false, libpb_bytes.size()),
+#endif
+#ifdef OMNIBUF_HAS_FLATBUFFERS
+          run_bench(
+              cfg,
+              "FlatBuffers",
+              [&] {
+                const auto* ptr = fb_sample.get();
+                do_not_optimize(ptr);
+                const auto out = omnibuf_bench_fb::encode_into(*fb_scratch, *ptr);
+                sink_span(out);
+              },
+              false, false, fb_bytes.size()),
+#endif
+#ifdef OMNIBUF_HAS_CAPNPROTO
+          run_bench(
+              cfg,
+              "Cap'n Proto",
+              [&] {
+                const auto* ptr = capnp_sample.get();
+                do_not_optimize(ptr);
+                const auto out = omnibuf_bench_capnp::encode_into(*capnp_scratch, *ptr);
+                sink_span(out);
+              },
+              false, false, capnp_bytes.size()),
+#endif
+#ifdef OMNIBUF_HAS_MSGPACK
+          run_bench(
+              cfg,
+              "MessagePack",
+              [&] {
+                const auto* ptr = mp_sample.get();
+                do_not_optimize(ptr);
+                const auto out = omnibuf_bench_msgpack::encode_into(*mp_scratch, *ptr);
+                sink_span(out);
+              },
+              false, false, mp_bytes.size()),
+#endif
+#ifdef OMNIBUF_HAS_AVRO
+          run_bench(
+              cfg,
+              "Avro (Raw Binary)",
+              [&] {
+                const auto* ptr = avro_sample.get();
+                do_not_optimize(ptr);
+                const auto out = omnibuf_bench_avro::encode_into(*avro_scratch, *ptr);
+                sink_span(out);
+              },
+              false, false, avro_bytes.size()),
 #endif
           run_bench(
               cfg,
@@ -1698,6 +2040,62 @@ int main(int argc, char** argv) {
                 do_not_optimize(d);
               }),
 #endif
+#ifdef OMNIBUF_HAS_FLATBUFFERS
+          run_bench(
+              cfg,
+              "FlatBuffers",
+              [&] {
+                std::span<const uint8_t> sp(fb_bytes);
+                do_not_optimize(sp);
+                uint64_t d = 0;
+                if (!omnibuf_bench_fb::decode_and_digest(sp, d)) {
+                  std::abort();
+                }
+                do_not_optimize(d);
+              }),
+#endif
+#ifdef OMNIBUF_HAS_CAPNPROTO
+          run_bench(
+              cfg,
+              "Cap'n Proto",
+              [&] {
+                std::span<const uint8_t> sp(capnp_bytes);
+                do_not_optimize(sp);
+                uint64_t d = 0;
+                if (!omnibuf_bench_capnp::decode_and_digest(sp, d)) {
+                  std::abort();
+                }
+                do_not_optimize(d);
+              }),
+#endif
+#ifdef OMNIBUF_HAS_MSGPACK
+          run_bench(
+              cfg,
+              "MessagePack",
+              [&] {
+                std::span<const uint8_t> sp(mp_bytes);
+                do_not_optimize(sp);
+                uint64_t d = 0;
+                if (!omnibuf_bench_msgpack::decode_and_digest(*mp_scratch, sp, d)) {
+                  std::abort();
+                }
+                do_not_optimize(d);
+              }),
+#endif
+#ifdef OMNIBUF_HAS_AVRO
+          run_bench(
+              cfg,
+              "Avro (Raw Binary)",
+              [&] {
+                std::span<const uint8_t> sp(avro_bytes);
+                do_not_optimize(sp);
+                uint64_t d = 0;
+                if (!omnibuf_bench_avro::decode_and_digest(*avro_scratch, sp, d)) {
+                  std::abort();
+                }
+                do_not_optimize(d);
+              }),
+#endif
           run_bench(
               cfg,
               "JSON",
@@ -1727,10 +2125,7 @@ int main(int argc, char** argv) {
                 const PeerUpdateView view(sp);
                 const std::string_view city = view.get_location().get_city();
                 if (city != "Frankfurt") std::abort();
-                const char* p = city.data();
-                const size_t n = city.size();
-                do_not_optimize(p);
-                do_not_optimize(n);
+                sink_string_view(city);
               },
               true, true),
 #ifdef OMNIBUF_HAS_LIBPROTOBUF
@@ -1747,6 +2142,62 @@ int main(int argc, char** argv) {
                 sink_string(libpb_city);
               }),
 #endif
+#ifdef OMNIBUF_HAS_FLATBUFFERS
+          run_bench(
+              cfg,
+              "FlatBuffers",
+              [&] {
+                std::span<const uint8_t> sp(fb_bytes);
+                do_not_optimize(sp);
+                std::string_view city;
+                if (!omnibuf_bench_fb::lookup_city(sp, city) || city != "Frankfurt") {
+                  std::abort();
+                }
+                sink_string_view(city);
+              }),
+#endif
+#ifdef OMNIBUF_HAS_CAPNPROTO
+          run_bench(
+              cfg,
+              "Cap'n Proto",
+              [&] {
+                std::span<const uint8_t> sp(capnp_bytes);
+                do_not_optimize(sp);
+                std::string_view city;
+                if (!omnibuf_bench_capnp::lookup_city(sp, city) || city != "Frankfurt") {
+                  std::abort();
+                }
+                sink_string_view(city);
+              }),
+#endif
+#ifdef OMNIBUF_HAS_MSGPACK
+          run_bench(
+              cfg,
+              "MessagePack",
+              [&] {
+                std::span<const uint8_t> sp(mp_bytes);
+                do_not_optimize(sp);
+                std::string_view city;
+                if (!omnibuf_bench_msgpack::lookup_city(sp, city) || city != "Frankfurt") {
+                  std::abort();
+                }
+                sink_string_view(city);
+              }),
+#endif
+#ifdef OMNIBUF_HAS_AVRO
+          run_bench(
+              cfg,
+              "Avro (Raw Binary)",
+              [&] {
+                std::span<const uint8_t> sp(avro_bytes);
+                do_not_optimize(sp);
+                if (!omnibuf_bench_avro::lookup_city(*avro_scratch, sp, avro_city) ||
+                    avro_city != "Frankfurt") {
+                  std::abort();
+                }
+                sink_string(avro_city);
+              }),
+#endif
           run_bench(
               cfg,
               "JSON",
@@ -1757,10 +2208,7 @@ int main(int argc, char** argv) {
                     json_msg.location->city != "Frankfurt") {
                   std::abort();
                 }
-                const char* p = json_msg.location->city.data();
-                const size_t n = json_msg.location->city.size();
-                do_not_optimize(p);
-                do_not_optimize(n);
+                sink_string_view(json_msg.location->city);
               }),
       },
   };
@@ -1794,6 +2242,54 @@ int main(int argc, char** argv) {
                 do_not_optimize(sp);
                 if (!omnibuf_bench_pb::mutate_sequence(*libpb_scratch, sp, libpb_out)) std::abort();
                 sink_string(libpb_out);
+              }),
+#endif
+#ifdef OMNIBUF_HAS_FLATBUFFERS
+          run_bench(
+              cfg,
+              "FlatBuffers",
+              [&] {
+                std::span<const uint8_t> sp(fb_bytes);
+                do_not_optimize(sp);
+                const auto out = omnibuf_bench_fb::mutate_sequence(*fb_scratch, sp);
+                if (out.empty()) std::abort();
+                sink_span(out);
+              }),
+#endif
+#ifdef OMNIBUF_HAS_CAPNPROTO
+          run_bench(
+              cfg,
+              "Cap'n Proto",
+              [&] {
+                std::span<const uint8_t> sp(capnp_bytes);
+                do_not_optimize(sp);
+                const auto out = omnibuf_bench_capnp::mutate_sequence(*capnp_scratch, sp);
+                if (out.empty()) std::abort();
+                sink_span(out);
+              }),
+#endif
+#ifdef OMNIBUF_HAS_MSGPACK
+          run_bench(
+              cfg,
+              "MessagePack",
+              [&] {
+                std::span<const uint8_t> sp(mp_bytes);
+                do_not_optimize(sp);
+                const auto out = omnibuf_bench_msgpack::mutate_sequence(*mp_scratch, sp);
+                if (out.empty()) std::abort();
+                sink_span(out);
+              }),
+#endif
+#ifdef OMNIBUF_HAS_AVRO
+          run_bench(
+              cfg,
+              "Avro (Raw Binary)",
+              [&] {
+                std::span<const uint8_t> sp(avro_bytes);
+                do_not_optimize(sp);
+                const auto out = omnibuf_bench_avro::mutate_sequence(*avro_scratch, sp);
+                if (out.empty()) std::abort();
+                sink_span(out);
               }),
 #endif
           run_bench(
@@ -1851,6 +2347,54 @@ int main(int argc, char** argv) {
               },
               false, false, libpb_shifted_str.size()),
 #endif
+#ifdef OMNIBUF_HAS_FLATBUFFERS
+          run_bench(
+              cfg,
+              "FlatBuffers",
+              [&] {
+                const auto* ptr = fb_shifted.get();
+                do_not_optimize(ptr);
+                const auto out = omnibuf_bench_fb::encode_into(*fb_scratch, *ptr);
+                sink_span(out);
+              },
+              false, false, fb_shifted_bytes.size()),
+#endif
+#ifdef OMNIBUF_HAS_CAPNPROTO
+          run_bench(
+              cfg,
+              "Cap'n Proto",
+              [&] {
+                const auto* ptr = capnp_shifted.get();
+                do_not_optimize(ptr);
+                const auto out = omnibuf_bench_capnp::encode_into(*capnp_scratch, *ptr);
+                sink_span(out);
+              },
+              false, false, capnp_shifted_bytes.size()),
+#endif
+#ifdef OMNIBUF_HAS_MSGPACK
+          run_bench(
+              cfg,
+              "MessagePack",
+              [&] {
+                const auto* ptr = mp_shifted.get();
+                do_not_optimize(ptr);
+                const auto out = omnibuf_bench_msgpack::encode_into(*mp_scratch, *ptr);
+                sink_span(out);
+              },
+              false, false, mp_shifted_bytes.size()),
+#endif
+#ifdef OMNIBUF_HAS_AVRO
+          run_bench(
+              cfg,
+              "Avro (Raw Binary)",
+              [&] {
+                const auto* ptr = avro_shifted.get();
+                do_not_optimize(ptr);
+                const auto out = omnibuf_bench_avro::encode_into(*avro_scratch, *ptr);
+                sink_span(out);
+              },
+              false, false, avro_shifted_bytes.size()),
+#endif
           run_bench(
               cfg,
               "JSON",
@@ -1893,6 +2437,61 @@ int main(int argc, char** argv) {
                 sink_string(libpb_out);
               },
               false, false, grown_pb_wire_bytes),
+#endif
+#ifdef OMNIBUF_HAS_FLATBUFFERS
+          run_bench(
+              cfg,
+              "FlatBuffers",
+              [&] {
+                std::span<const uint8_t> sp(fb_routing_32_bytes);
+                do_not_optimize(sp);
+                const auto out = omnibuf_bench_fb::mutate_embedded_grow(*fb_scratch, sp, grown_dc);
+                if (out.empty()) std::abort();
+                sink_span(out);
+              },
+              false, false, grown_fb_wire_bytes),
+#endif
+#ifdef OMNIBUF_HAS_CAPNPROTO
+          run_bench(
+              cfg,
+              "Cap'n Proto",
+              [&] {
+                std::span<const uint8_t> sp(capnp_routing_32_bytes);
+                do_not_optimize(sp);
+                const auto out =
+                    omnibuf_bench_capnp::mutate_embedded_grow(*capnp_scratch, sp, grown_dc);
+                if (out.empty()) std::abort();
+                sink_span(out);
+              },
+              false, false, grown_capnp_wire_bytes),
+#endif
+#ifdef OMNIBUF_HAS_MSGPACK
+          run_bench(
+              cfg,
+              "MessagePack",
+              [&] {
+                std::span<const uint8_t> sp(mp_routing_32_bytes);
+                do_not_optimize(sp);
+                const auto out =
+                    omnibuf_bench_msgpack::mutate_embedded_grow(*mp_scratch, sp, grown_dc);
+                if (out.empty()) std::abort();
+                sink_span(out);
+              },
+              false, false, grown_mp_wire_bytes),
+#endif
+#ifdef OMNIBUF_HAS_AVRO
+          run_bench(
+              cfg,
+              "Avro (Raw Binary)",
+              [&] {
+                std::span<const uint8_t> sp(avro_routing_32_bytes);
+                do_not_optimize(sp);
+                const auto out =
+                    omnibuf_bench_avro::mutate_embedded_grow(*avro_scratch, sp, grown_dc);
+                if (out.empty()) std::abort();
+                sink_span(out);
+              },
+              false, false, grown_avro_wire_bytes),
 #endif
           run_bench(
               cfg,

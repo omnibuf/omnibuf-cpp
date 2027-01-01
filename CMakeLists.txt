@@ -295,4 +295,138 @@ if(OMNIBUF_BUILD_TESTS)
     target_compile_definitions(omnibuf_bench PRIVATE OMNIBUF_HAS_LIBPROTOBUF=1)
     message(STATUS "omnibuf_bench: enabling official libprotobuf peer comparison")
   endif()
+
+  # Optional FlatBuffers competitor benchmark when installed.
+  find_package(flatbuffers CONFIG QUIET)
+  find_program(OMNIBUF_FLATC_EXECUTABLE NAMES flatc)
+  if(NOT flatbuffers_FOUND)
+    find_path(OMNIBUF_FLATBUFFERS_INCLUDE_DIR NAMES flatbuffers/flatbuffers.h)
+  endif()
+  if((flatbuffers_FOUND OR OMNIBUF_FLATBUFFERS_INCLUDE_DIR) AND OMNIBUF_FLATC_EXECUTABLE)
+    set(OMNIBUF_FB_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/fb_gen")
+    set(OMNIBUF_FB_GEN_H "${OMNIBUF_FB_GEN_DIR}/peer_generated.h")
+    add_custom_command(
+      OUTPUT "${OMNIBUF_FB_GEN_H}"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${OMNIBUF_FB_GEN_DIR}"
+      COMMAND "${OMNIBUF_FLATC_EXECUTABLE}"
+        --cpp
+        -o "${OMNIBUF_FB_GEN_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/peer.fbs"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/peer.fbs"
+      COMMENT "Generating FlatBuffers C++ peer benchmark header"
+      VERBATIM
+    )
+    add_library(
+      omnibuf_bench_flatbuffers STATIC
+      benchmarks/flatbuffers_peer.cpp
+      "${OMNIBUF_FB_GEN_H}"
+    )
+    target_compile_features(omnibuf_bench_flatbuffers PRIVATE cxx_std_20)
+    target_compile_options(omnibuf_bench_flatbuffers PRIVATE -O3 -DNDEBUG)
+    target_include_directories(omnibuf_bench_flatbuffers SYSTEM PRIVATE "${OMNIBUF_FB_GEN_DIR}")
+    if(TARGET flatbuffers::flatbuffers)
+      target_link_libraries(omnibuf_bench_flatbuffers PRIVATE flatbuffers::flatbuffers)
+    elseif(TARGET flatbuffers::flatbuffers_shared)
+      target_link_libraries(omnibuf_bench_flatbuffers PRIVATE flatbuffers::flatbuffers_shared)
+    else()
+      target_include_directories(omnibuf_bench_flatbuffers SYSTEM PRIVATE "${OMNIBUF_FLATBUFFERS_INCLUDE_DIR}")
+    endif()
+    target_link_libraries(omnibuf_bench PRIVATE omnibuf_bench_flatbuffers)
+    target_compile_definitions(omnibuf_bench PRIVATE OMNIBUF_HAS_FLATBUFFERS=1)
+    message(STATUS "omnibuf_bench: enabling FlatBuffers peer comparison")
+  endif()
+
+  # Optional Cap'n Proto competitor benchmark when installed.
+  find_package(CapnProto CONFIG QUIET)
+  find_program(OMNIBUF_CAPNP_EXECUTABLE NAMES capnp)
+  if(CapnProto_FOUND AND OMNIBUF_CAPNP_EXECUTABLE)
+    set(OMNIBUF_CAPNP_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/capnp_gen")
+    set(OMNIBUF_CAPNP_GEN_H "${OMNIBUF_CAPNP_GEN_DIR}/peer.capnp.h")
+    set(OMNIBUF_CAPNP_GEN_CC "${OMNIBUF_CAPNP_GEN_DIR}/peer.capnp.c++")
+    add_custom_command(
+      OUTPUT "${OMNIBUF_CAPNP_GEN_H}" "${OMNIBUF_CAPNP_GEN_CC}"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${OMNIBUF_CAPNP_GEN_DIR}"
+      COMMAND "${OMNIBUF_CAPNP_EXECUTABLE}"
+        compile
+        "-oc++:${OMNIBUF_CAPNP_GEN_DIR}"
+        "--src-prefix=${CMAKE_CURRENT_SOURCE_DIR}/benchmarks"
+        "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/peer.capnp"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/peer.capnp"
+      COMMENT "Generating Cap'n Proto C++ peer benchmark source"
+      VERBATIM
+    )
+    add_library(
+      omnibuf_bench_capnp STATIC
+      benchmarks/capnp_peer.cpp
+      "${OMNIBUF_CAPNP_GEN_CC}"
+    )
+    target_compile_features(omnibuf_bench_capnp PRIVATE cxx_std_20)
+    target_compile_options(omnibuf_bench_capnp PRIVATE -O3 -DNDEBUG)
+    target_include_directories(omnibuf_bench_capnp SYSTEM PRIVATE "${OMNIBUF_CAPNP_GEN_DIR}")
+    target_link_libraries(omnibuf_bench_capnp PRIVATE CapnProto::capnp)
+    target_link_libraries(omnibuf_bench PRIVATE omnibuf_bench_capnp)
+    target_compile_definitions(omnibuf_bench PRIVATE OMNIBUF_HAS_CAPNPROTO=1)
+    message(STATUS "omnibuf_bench: enabling Cap'n Proto peer comparison")
+  endif()
+
+  # Optional MessagePack (msgpack-cxx) competitor benchmark when installed.
+  if(POLICY CMP0167)
+    cmake_policy(SET CMP0167 NEW)
+  endif()
+  find_package(msgpack-cxx CONFIG QUIET)
+  if(NOT msgpack-cxx_FOUND)
+    find_path(OMNIBUF_MSGPACK_INCLUDE_DIR NAMES msgpack.hpp)
+  endif()
+  if(msgpack-cxx_FOUND OR OMNIBUF_MSGPACK_INCLUDE_DIR)
+    add_library(omnibuf_bench_msgpack STATIC benchmarks/msgpack_peer.cpp)
+    target_compile_features(omnibuf_bench_msgpack PRIVATE cxx_std_20)
+    target_compile_options(omnibuf_bench_msgpack PRIVATE -O3 -DNDEBUG)
+    if(TARGET msgpack-cxx)
+      target_link_libraries(omnibuf_bench_msgpack PRIVATE msgpack-cxx)
+    else()
+      target_include_directories(omnibuf_bench_msgpack SYSTEM PRIVATE "${OMNIBUF_MSGPACK_INCLUDE_DIR}")
+      target_compile_definitions(omnibuf_bench_msgpack PRIVATE MSGPACK_USE_BOOST=0)
+    endif()
+    target_link_libraries(omnibuf_bench PRIVATE omnibuf_bench_msgpack)
+    target_compile_definitions(omnibuf_bench PRIVATE OMNIBUF_HAS_MSGPACK=1)
+    message(STATUS "omnibuf_bench: enabling MessagePack peer comparison")
+  endif()
+
+  # Optional Apache Avro (avro-cpp) competitor benchmark when installed.
+  find_package(avro-cpp CONFIG QUIET)
+  find_program(OMNIBUF_AVROGENCPP_EXECUTABLE NAMES avrogencpp)
+  if(avro-cpp_FOUND AND OMNIBUF_AVROGENCPP_EXECUTABLE)
+    set(OMNIBUF_AVRO_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/avro_gen")
+    set(OMNIBUF_AVRO_GEN_H "${OMNIBUF_AVRO_GEN_DIR}/peer_avro.hh")
+    add_custom_command(
+      OUTPUT "${OMNIBUF_AVRO_GEN_H}"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${OMNIBUF_AVRO_GEN_DIR}"
+      COMMAND "${OMNIBUF_AVROGENCPP_EXECUTABLE}"
+        -i "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/peer.avsc"
+        -o "${OMNIBUF_AVRO_GEN_H}"
+        -n avro_bench
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/peer.avsc"
+      COMMENT "Generating Apache Avro C++ peer benchmark header"
+      VERBATIM
+    )
+    add_library(
+      omnibuf_bench_avro STATIC
+      benchmarks/avro_peer.cpp
+      "${OMNIBUF_AVRO_GEN_H}"
+    )
+    target_compile_features(omnibuf_bench_avro PRIVATE cxx_std_20)
+    target_compile_options(omnibuf_bench_avro PRIVATE -O3 -DNDEBUG)
+    target_include_directories(omnibuf_bench_avro SYSTEM PRIVATE "${OMNIBUF_AVRO_GEN_DIR}")
+    if(TARGET avro-cpp::avrocpp_shared)
+      target_link_libraries(omnibuf_bench_avro PRIVATE avro-cpp::avrocpp_shared)
+    else()
+      target_link_libraries(omnibuf_bench_avro PRIVATE avro-cpp::avrocpp_static)
+    endif()
+    if(TARGET fmt::fmt)
+      target_link_libraries(omnibuf_bench_avro PRIVATE fmt::fmt)
+    endif()
+    target_link_libraries(omnibuf_bench PRIVATE omnibuf_bench_avro)
+    target_compile_definitions(omnibuf_bench PRIVATE OMNIBUF_HAS_AVRO=1)
+    message(STATUS "omnibuf_bench: enabling Apache Avro peer comparison")
+  endif()
 endif()

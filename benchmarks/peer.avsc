@@ -1,0 +1,38 @@
+{
+  "type": "record",
+  "name": "PeerUpdate",
+  "namespace": "omnibuf.bench.v1",
+  "fields": [
+    {"name": "asn", "type": "int"},
+    {"name": "router_id", "type": "string"},
+    {"name": "active", "type": "boolean"},
+    {"name": "uptime_sec", "type": "long"},
+    {"name": "rssi_dbm", "type": "int"},
+    {"name": "cpu_load", "type": "double"},
+    {"name": "tags", "type": {"type": "array", "items": "string"}},
+    {"name": "prefixes", "type": {"type": "array", "items": "int"}},
+    {"name": "location", "type": {
+      "type": "record",
+      "name": "Location",
+      "fields": [
+        {"name": "region", "type": "string"},
+        {"name": "datacenter", "type": "string"},
+        {"name": "city", "type": "string"},
+        {"name": "rack", "type": "int"},
+        {"name": "latitude", "type": "float"},
+        {"name": "longitude", "type": "float"}
+      ]
+    }},
+    {"name": "neighbors", "type": {"type": "array", "items": {
+      "type": "record",
+      "name": "Neighbor",
+      "fields": [
+        {"name": "peer_asn", "type": "int"},
+        {"name": "router", "type": "string"},
+        {"name": "latency_us", "type": "int"},
+        {"name": "established", "type": "boolean"}
+      ]
+    }}},
+    {"name": "sequence", "type": "long"}
+  ]
+}
