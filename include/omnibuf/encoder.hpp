@@ -605,6 +605,7 @@ template <uint8_t KeyWT, typename MapT, typename SubEncodeFn>
 [[nodiscard]] inline const char* try_encode_submsg_map(FastWriter& w,
                                                        const MapT& m,
                                                        SubEncodeFn&& encode_sub) {
+  using MappedT = typename MapT::mapped_type;
   size_t body_hint = 2 + varint_size(m.size());
   for (const auto& [k, v] : m) {
     (void)k;
@@ -618,7 +619,9 @@ template <uint8_t KeyWT, typename MapT, typename SubEncodeFn>
     } else {
       body_hint += 1;
     }
-    if constexpr (requires { { v.min_wire_size(1) } -> std::convertible_to<size_t>; }) {
+    if constexpr (requires(const MappedT& val) {
+                    { val.min_wire_size(1) } -> std::convertible_to<size_t>;
+                  }) {
       const size_t sh = v.min_wire_size(1);
       body_hint += (sh > 16383u ? 4u : 2u) + sh;
     } else {
@@ -635,7 +638,9 @@ template <uint8_t KeyWT, typename MapT, typename SubEncodeFn>
       return err;
     }
     size_t sh = 0;
-    if constexpr (requires { { v.min_wire_size(1) } -> std::convertible_to<size_t>; }) {
+    if constexpr (requires(const MappedT& val) {
+                    { val.min_wire_size(1) } -> std::convertible_to<size_t>;
+                  }) {
       if (map_4b) {
         sh = v.min_wire_size(1);
       }
